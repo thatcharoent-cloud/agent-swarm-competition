@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import types
@@ -141,7 +142,10 @@ def test_cli_baseline_runs_single_agent_mock(tmp_path, capsys):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _docker_daemon_ready(), reason="Docker daemon not running")
+@pytest.mark.skipif(
+    os.environ.get("RUN_DOCKER_TESTS") != "1" or not _docker_daemon_ready(),
+    reason="Opt-in live Docker test (set RUN_DOCKER_TESTS=1 with Docker daemon running)",
+)
 async def test_docker_sandbox_live_isolation_and_benchmarks(tmp_path):
     dsbx = DockerSandbox()
     # 1. Verify --network=none blocks outbound socket connect and --read-only blocks writes
