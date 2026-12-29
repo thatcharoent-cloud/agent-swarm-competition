@@ -409,6 +409,169 @@ def load_run_state(run_dir: Path, event_limit: int = 300) -> dict[str, Any]:
         conn.close()
 
 
+def _backtest_cases_for_run(run_dir: Path, task_name: str) -> list[dict[str, Any]]:
+    """Return the visible + hidden backtest price series for a trading run."""
+    from .benchmarks import CASES, _gen_noisy_series
+
+    if "hard_live_quant_demo" in str(run_dir.name):
+        return [
+            {"case_id": "noisy_chop_bull", "is_holdout": False, "fee_bps": 15.0,
+             "prices": _gen_noisy_series(140, [(0, 0.002, 0.010), (50, -0.001, 0.013), (95, 0.005, 0.009)], seed=101)},
+            {"case_id": "vol_spike_flip", "is_holdout": False, "fee_bps": 15.0,
+             "prices": _gen_noisy_series(150, [(0, 0.004, 0.009), (60, -0.006, 0.016), (110, 0.003, 0.012)], seed=202)},
+            {"case_id": "oos_whipsaw_crash", "is_holdout": True, "fee_bps": 15.0,
+             "prices": _gen_noisy_series(160, [(0, -0.004, 0.011), (45, 0.006, 0.011), (90, -0.007, 0.015), (130, 0.004, 0.010)], seed=303)},
+            {"case_id": "oos_bear_rally", "is_holdout": True, "fee_bps": 15.0,
+             "prices": _gen_noisy_series(160, [(0, -0.005, 0.012), (70, 0.005, 0.012), (120, -0.003, 0.013)], seed=404)},
+        ]
+
+    spec_cases = CASES.get(task_name)
+    if not spec_cases:
+        return []
+    out: list[dict[str, Any]] = []
+    for is_holdout, key in ((False, "visible"), (True, "holdout")):
+        for c in spec_cases.get(key, ()):
+            prices = list(c.inputs.get("prices", []))
+            if len(prices) >= 2:
+                out.append(
+                    {
+                        "case_id": c.case_id,
+                        "is_holdout": is_holdout,
+                        "fee_bps": float(c.inputs.get("fee_bps", 5.0)),
+                        "prices": prices,
+                    }
+                )
+    return out
+
+
+def compute_agent_backtest_timeline(run_dir: Path, agent_id: str) -> dict[str, Any]:
+    """Run an agent's saved solution.py inside LocalSubprocessSandbox (never exec in-process)
+    to extract daily BUY/HOLD/SELL signals, $10,000 equity curve, Buy & Hold baseline, and trade log.
+    """
+    import asyncio
+    from .benchmarks import WORKER_SOURCE, _eval_backtest_metrics, _parse_worker_outputs
+    from .sandbox import LocalSubprocessSandbox
+
+    if not agent_id or "/" in agent_id or "\\" in agent_id or ".." in agent_id:
+        raise ValueError("Invalid agent_id")
+
+    state = load_run_state(run_dir)
+    task_name = str((state.get("run") or {}).get("task_name") or "")
+    if task_name not in ("strategy_backtest", "strategy_backtest_v2"):
+        return {"supported": False, "reason": "Not a trading strategy benchmark.", "charts": []}
+
+    agent = next((a for a in state.get("agents", []) if a["agent_id"] == agent_id), None)
+    if agent is None:
+        return {"supported": True, "agent_id": agent_id, "error": "Agent not found", "charts": []}
+
+    sol_code = agent.get("solution_code") or ""
+    if not sol_code.strip():
+        return {"supported": True, "agent_id": agent_id, "error": "No solution.py submitted", "charts": []}
+
+    cases = _backtest_cases_for_run(Path(run_dir), task_name)
+    if not cases:
+        return {"supported": True, "agent_id": agent_id, "error": "No price series available", "charts": []}
+
+    # Run inside isolated subprocess sandbox (never exec untrusted code inside dashboard server).
+    request = {
+        "task": task_name,
+        "cases": [{"case_id": c["case_id"], "prices": c["prices"]} for c in cases],
+    }
+    sbx = LocalSubprocessSandbox()
+    res = asyncio.run(
+        sbx.run_python(
+            {"solution.py": sol_code, "worker.py": WORKER_SOURCE},
+            "worker.py",
+            timeout_sec=5.0,
+            stdin_data=json.dumps(request).encode("utf-8"),
+        )
+    )
+    outputs, problem = _parse_worker_outputs(res.stdout)
+    if outputs is None:
+        return {
+            "supported": True,
+            "agent_id": agent_id,
+            "error": problem or f"Execution failed (exit={res.exit_code})",
+            "charts": [],
+        }
+
+    charts: list[dict[str, Any]] = []
+    for c in cases:
+        raw = outputs.get(c["case_id"]) or {}
+        out = raw.get("output") if isinstance(raw, dict) else None
+        if not isinstance(out, dict) or not out.get("ok"):
+            charts.append(
+                {
+                    "case_id": c["case_id"],
+                    "is_holdout": c["is_holdout"],
+                    "fee_bps": c["fee_bps"],
+                    "error": str(out.get("error") if isinstance(out, dict) else raw.get("import_error") or "failed"),
+                }
+            )
+            continue
+
+        prices = c["prices"]
+        signals = [max(-1.0, min(1.0, float(s))) for s in out.get("signals", [])]
+        metrics = _eval_backtest_metrics(prices, signals, fee_bps=c["fee_bps"])
+        fee = c["fee_bps"] / 10000.0
+        eq = [10000.0]
+        bh = [10000.0]
+        prev_pos = 0.0
+        trades: list[dict[str, Any]] = []
+
+        def _regime(pos: float) -> str:
+            if pos > 0.05:
+                return "BUY"
+            if pos < -0.05:
+                return "SELL"
+            return "HOLD"
+
+        prev_regime = "HOLD"
+        for t in range(len(prices) - 1):
+            pos = signals[t] if t < len(signals) else 0.0
+            turn = abs(pos - prev_pos)
+            bar_ret = (prices[t + 1] - prices[t]) / max(1e-9, prices[t])
+            net = pos * bar_ret - fee * turn
+            eq.append(round(eq[-1] * max(1e-9, 1.0 + net), 2))
+            bh.append(round(bh[-1] * max(1e-9, 1.0 + bar_ret), 2))
+            reg = _regime(pos)
+            if reg != prev_regime:
+                trades.append(
+                    {
+                        "day": t,
+                        "price": round(prices[t], 2),
+                        "action": reg,
+                        "from_pos": round(prev_pos, 2),
+                        "to_pos": round(pos, 2),
+                    }
+                )
+                prev_regime = reg
+            prev_pos = pos
+
+        charts.append(
+            {
+                "case_id": c["case_id"],
+                "is_holdout": c["is_holdout"],
+                "fee_bps": c["fee_bps"],
+                "prices": [round(p, 2) for p in prices],
+                "signals": [round(s, 3) for s in signals],
+                "equity": eq,
+                "buy_hold_equity": bh,
+                "trades": trades[:60],
+                "trade_count": len(trades),
+                "metrics": {
+                    "total_return": round(metrics["total_return"], 5),
+                    "pnl_usd": round(10000.0 * metrics["total_return"], 2),
+                    "sharpe": round(metrics["sharpe"], 2),
+                    "max_drawdown": round(metrics["max_drawdown"], 5),
+                    "turnover": round(metrics["turnover"], 2),
+                },
+            }
+        )
+
+    return {"supported": True, "agent_id": agent_id, "task_name": task_name, "charts": charts}
+
+
 def load_events_after(run_dir: Path, after_id: int = 0, limit: int = 200) -> list[dict[str, Any]]:
     """Return events with id > after_id from swarm.db (read-only) or events.jsonl fallback."""
     db_path = Path(run_dir) / "swarm.db"
@@ -443,26 +606,36 @@ _DASHBOARD_HTML = """<!doctype html>
 <title>Swarm Competition — Live Lineage Dashboard</title>
 <style>
   :root {
-    --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3;
-    --muted: #8b949e; --accent: #58a6ff; --green: #3fb950; --red: #f85149;
-    --amber: #d29922; --cyan: #39c5cf;
+    --bg: #080b12; --panel: #0f1420; --panel2: #131929; --border: rgba(148, 163, 184, 0.14); --text: #edf2f7;
+    --muted: #8b9bb4; --accent: #38bdf8; --green: #34d399; --red: #fb7185;
+    --amber: #fbbf24; --cyan: #2dd4bf; --violet: #a78bfa;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); font-size: 13px; }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 12px; flex-wrap: wrap; }
-  header h1 { margin: 0; font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: #21262d; }
+  body { margin: 0; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: radial-gradient(circle at 12% 0%, #102033 0%, #080b12 42%); color: var(--text); font-size: 13px; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 11px 20px; border-bottom: 1px solid var(--border); background: rgba(15, 20, 32, 0.88); backdrop-filter: blur(10px); gap: 12px; flex-wrap: wrap; position: sticky; top: 0; z-index: 20; }
+  header h1 { margin: 0; font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; letter-spacing: -0.01em; }
+  .badge { font-size: 11px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: rgba(30, 41, 59, 0.8); }
   .badge.running { border-color: var(--cyan); color: var(--cyan); }
   .badge.finished { border-color: var(--green); color: var(--green); }
   .badge.waiting, .badge.missing { border-color: var(--amber); color: var(--amber); }
   .controls { display: flex; align-items: center; gap: 8px; }
-  select, button { background: #21262d; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
-  button:hover, select:hover { border-color: var(--accent); }
-  main { padding: 14px 18px; display: grid; gap: 14px; }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-  .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-value { font-size: 20px; font-weight: 600; margin-top: 4px; }
+  select, button { background: #161d2e; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 11px; font-size: 12px; cursor: pointer; transition: border-color 0.15s; }
+  button:hover, select:hover { border-color: var(--cyan); }
+  main { padding: 16px 20px; display: grid; gap: 14px; max-width: 1520px; margin: 0 auto; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+  .card { background: linear-gradient(180deg, rgba(19,25,41,0.92), rgba(13,18,29,0.95)); border: 1px solid var(--border); border-radius: 12px; padding: 14px; box-shadow: 0 8px 24px rgba(0,0,0,0.28); }
+  .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi-value { font-size: 26px; font-weight: 600; margin-top: 6px; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+  .bt-grid { display: grid; grid-template-columns: 1.5fr 1fr; gap: 14px; }
+  @media (max-width: 1024px) { .bt-grid { grid-template-columns: 1fr; } }
+  .bt-stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 10px; }
+  .bt-stat { background: #0a0f1a; border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .bt-stat strong { font-size: 13px; margin-left: 4px; }
+  .trades-box { max-height: 145px; overflow: auto; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0a0f1a; border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; }
+  .trade-row { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid rgba(148,163,184,0.08); }
+  .act-BUY { color: var(--green); font-weight: 600; }
+  .act-SELL { color: var(--red); font-weight: 600; }
+  .act-HOLD { color: var(--muted); }
   .bars { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
   .bar-track { height: 8px; background: #21262d; border-radius: 999px; overflow: hidden; margin-top: 6px; }
   .bar-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
@@ -544,6 +717,28 @@ _DASHBOARD_HTML = """<!doctype html>
   </section>
   <section class="kpis" id="kpis"></section>
   <section class="bars" id="bars"></section>
+  <section id="trading-card" class="card" style="display:none">
+    <div class="panel-title">
+      <span>Trading Timeline — Buy / Hold / Sell Decisions (<span id="bt-agent-label" class="mono" style="color:var(--cyan)">-</span>)</span>
+      <div class="chips" id="bt-chart-tabs"></div>
+    </div>
+    <div id="bt-status" class="muted">Select an agent to load its day-by-day trading timeline.</div>
+    <div id="bt-content" style="display:none">
+      <div class="bt-stats" id="bt-stats"></div>
+      <div class="bt-grid">
+        <div>
+          <div class="kpi-label" style="margin-bottom:4px">Price &amp; Signals (<span style="color:var(--green)">▲ BUY</span> · <span style="color:var(--muted)">• HOLD</span> · <span style="color:var(--red)">▼ SELL</span>)</div>
+          <svg id="bt-price-svg" width="100%" height="230" viewBox="0 0 760 230" style="background:#0a0f1a;border:1px solid var(--border);border-radius:8px"></svg>
+        </div>
+        <div>
+          <div class="kpi-label" style="margin-bottom:4px">$10,000 Account Growth (<span style="color:var(--cyan)">AI Strategy</span> vs <span style="color:var(--muted)">Buy &amp; Hold</span>)</div>
+          <svg id="bt-eq-svg" width="100%" height="150" viewBox="0 0 480 150" style="background:#0a0f1a;border:1px solid var(--border);border-radius:8px"></svg>
+          <div class="kpi-label" style="margin:6px 0 3px">Position Changes (<span id="bt-trade-count">0</span>)</div>
+          <div class="trades-box" id="bt-trades"></div>
+        </div>
+      </div>
+    </div>
+  </section>
   <section class="grid-2">
     <div class="card">
       <div class="panel-title"><span>Interactive Lineage Tree</span><span class="muted">Click any box to see details</span></div>
@@ -587,6 +782,9 @@ let selectedRun = "";
 let selectedAgentId = null;
 let eventFilter = "all";
 let lastState = null;
+let btCacheKey = "";
+let btData = null;
+let btCaseIdx = 0;
 
 const EVENT_FILTERS = ["all", "agent_killed", "agent_cloned", "agent_migrated", "reward_hacking_caught", "holdout_verified"];
 const OP_LABELS = {
@@ -728,6 +926,123 @@ function render(s) {
   renderScores(agents, s.scores_by_agent || {});
   renderEvents(s.events || []);
   renderAgentsTable(agents);
+  maybeLoadBacktest(s);
+}
+
+async function maybeLoadBacktest(s) {
+  const card = document.getElementById("trading-card");
+  const taskName = (s.run || {}).task_name || "";
+  if (taskName !== "strategy_backtest" && taskName !== "strategy_backtest_v2") {
+    card.style.display = "none";
+    return;
+  }
+  card.style.display = "block";
+  const agentId = selectedAgentId;
+  document.getElementById("bt-agent-label").textContent = agentId || "none";
+  if (!agentId) return;
+  const key = (selectedRun || ".") + "::" + agentId;
+  if (btCacheKey === key && btData) {
+    renderBacktest(btData);
+    return;
+  }
+  btCacheKey = key;
+  document.getElementById("bt-status").style.display = "block";
+  document.getElementById("bt-status").textContent = "Running sandboxed backtest timeline for " + agentId + "...";
+  document.getElementById("bt-content").style.display = "none";
+  const q = "?run=" + encodeURIComponent(selectedRun || ".") + "&agent=" + encodeURIComponent(agentId);
+  const res = await fetch("/api/backtest" + q);
+  if (!res.ok || btCacheKey !== key) return;
+  btData = await res.json();
+  btCaseIdx = 0;
+  renderBacktest(btData);
+}
+
+function renderBacktest(data) {
+  const statusEl = document.getElementById("bt-status");
+  const contentEl = document.getElementById("bt-content");
+  if (!data || data.error || !(data.charts || []).length) {
+    statusEl.style.display = "block";
+    statusEl.textContent = (data && data.error) ? ("Timeline unavailable: " + data.error) : "No backtest charts available.";
+    contentEl.style.display = "none";
+    return;
+  }
+  statusEl.style.display = "none";
+  contentEl.style.display = "block";
+  const tabsEl = document.getElementById("bt-chart-tabs");
+  tabsEl.innerHTML = data.charts.map((c, idx) =>
+    `<span class="chip ${idx === btCaseIdx ? "active" : ""}" data-idx="${idx}">${c.is_holdout ? "🔒 " : ""}${esc(c.case_id)}</span>`
+  ).join("");
+  tabsEl.querySelectorAll(".chip").forEach(el => {
+    el.addEventListener("click", () => { btCaseIdx = Number(el.getAttribute("data-idx")); renderBacktest(data); });
+  });
+  const c = data.charts[btCaseIdx] || data.charts[0];
+  if (c.error) {
+    document.getElementById("bt-stats").innerHTML = `<div class="bt-stat" style="color:var(--red)">Chart error: ${esc(c.error)}</div>`;
+    document.getElementById("bt-price-svg").innerHTML = "";
+    document.getElementById("bt-eq-svg").innerHTML = "";
+    document.getElementById("bt-trades").innerHTML = "";
+    return;
+  }
+  const m = c.metrics || {};
+  const pnlCol = (m.pnl_usd || 0) >= 0 ? "var(--green)" : "var(--red)";
+  document.getElementById("bt-stats").innerHTML =
+    `<div class="bt-stat">Return <strong style="color:${pnlCol}">${((m.total_return || 0)*100).toFixed(2)}%</strong></div>` +
+    `<div class="bt-stat">P&amp;L ($10k) <strong style="color:${pnlCol}">${(m.pnl_usd >= 0 ? "+" : "")}$${Number(m.pnl_usd || 0).toFixed(2)}</strong></div>` +
+    `<div class="bt-stat">Sharpe <strong>${Number(m.sharpe || 0).toFixed(2)}</strong></div>` +
+    `<div class="bt-stat">Max Drop <strong>${((m.max_drawdown || 0)*100).toFixed(2)}%</strong></div>` +
+    `<div class="bt-stat">Turnover <strong>${Number(m.turnover || 0).toFixed(1)}</strong></div>` +
+    `<div class="bt-stat">Fees <strong>${c.fee_bps} bps</strong></div>`;
+
+  // Price + BUY/HOLD/SELL Timeline SVG
+  const ps = c.prices || [], sigs = c.signals || [];
+  const W = 760, H = 230, padL = 44, padR = 14, padT = 18, padB = 34;
+  const minP = Math.min(...ps), maxP = Math.max(...ps), spanP = Math.max(1e-6, maxP - minP);
+  const px = i => padL + (i / Math.max(1, ps.length - 1)) * (W - padL - padR);
+  const py = p => (H - padB - 14) - ((p - minP) / spanP) * (H - padT - padB - 14);
+  const linePts = ps.map((p, i) => `${px(i).toFixed(1)},${py(p).toFixed(1)}`).join(" ");
+  const areaPts = `${px(0).toFixed(1)},${H-padB-14} ${linePts} ${px(ps.length-1).toFixed(1)},${H-padB-14}`;
+  const ribbonW = Math.max(1.5, (W - padL - padR) / Math.max(1, sigs.length));
+  const ribbon = sigs.map((s, i) => {
+    const col = s > 0.05 ? "#34d399" : s < -0.05 ? "#fb7185" : "#334155";
+    return `<rect x="${px(i).toFixed(1)}" y="${H-22}" width="${(ribbonW+0.5).toFixed(1)}" height="8" fill="${col}" opacity="0.85"/>`;
+  }).join("");
+  const markers = (c.trades || []).map(tr => {
+    const x = px(tr.day), y = py(tr.price);
+    if (tr.action === "BUY") return `<polygon points="${x},${y-8} ${x-5},${y+1} ${x+5},${y+1}" fill="#34d399"><title>Day ${tr.day}: BUY @ ${tr.price}</title></polygon>`;
+    if (tr.action === "SELL") return `<polygon points="${x},${y+8} ${x-5},${y-1} ${x+5},${y-1}" fill="#fb7185"><title>Day ${tr.day}: SELL @ ${tr.price}</title></polygon>`;
+    return `<circle cx="${x}" cy="${y}" r="2.5" fill="#94a3b8"><title>Day ${tr.day}: HOLD @ ${tr.price}</title></circle>`;
+  }).join("");
+  document.getElementById("bt-price-svg").innerHTML =
+    `<defs><linearGradient id="pGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.28"/><stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/></linearGradient></defs>` +
+    `<polygon points="${areaPts}" fill="url(#pGrad)"/>` +
+    `<polyline fill="none" stroke="#2dd4bf" stroke-width="2" points="${linePts}"/>` +
+    markers + ribbon +
+    `<text x="6" y="${py(maxP)+4}" fill="#8b9bb4" font-size="10">${maxP.toFixed(0)}</text>` +
+    `<text x="6" y="${py(minP)+4}" fill="#8b9bb4" font-size="10">${minP.toFixed(0)}</text>` +
+    `<text x="${padL}" y="${H-4}" fill="#8b9bb4" font-size="10">Day 0</text>` +
+    `<text x="${W-padR-38}" y="${H-4}" fill="#8b9bb4" font-size="10">Day ${ps.length-1}</text>`;
+
+  // Equity curve SVG ($10k AI vs Buy & Hold)
+  const eq = c.equity || [], bh = c.buy_hold_equity || [];
+  const allE = [...eq, ...bh];
+  const minE = Math.min(...allE), maxE = Math.max(...allE), spanE = Math.max(1e-6, maxE - minE);
+  const EW = 480, EH = 150, eL = 46, eR = 12, eT = 14, eB = 22;
+  const ex = i => eL + (i / Math.max(1, eq.length - 1)) * (EW - eL - eR);
+  const ey = v => (EH - eB) - ((v - minE) / spanE) * (EH - eT - eB);
+  const eqPts = eq.map((v, i) => `${ex(i).toFixed(1)},${ey(v).toFixed(1)}`).join(" ");
+  const bhPts = bh.map((v, i) => `${ex(i).toFixed(1)},${ey(v).toFixed(1)}`).join(" ");
+  document.getElementById("bt-eq-svg").innerHTML =
+    `<polyline fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" points="${bhPts}"/>` +
+    `<polyline fill="none" stroke="#2dd4bf" stroke-width="2.2" points="${eqPts}"/>` +
+    `<text x="4" y="${ey(maxE)+4}" fill="#8b9bb4" font-size="9">$${(maxE/1000).toFixed(1)}k</text>` +
+    `<text x="4" y="${ey(minE)+4}" fill="#8b9bb4" font-size="9">$${(minE/1000).toFixed(1)}k</text>` +
+    `<text x="${eL}" y="${EH-6}" fill="#8b9bb4" font-size="9">D0</text>` +
+    `<text x="${EW-eR-26}" y="${EH-6}" fill="#8b9bb4" font-size="9">D${eq.length-1}</text>`;
+
+  document.getElementById("bt-trade-count").textContent = String(c.trade_count ?? (c.trades || []).length);
+  document.getElementById("bt-trades").innerHTML = (c.trades || []).map(tr =>
+    `<div class="trade-row"><span>Day ${tr.day}</span><span class="act-${tr.action}">${tr.action}</span><span>$${Number(tr.price).toFixed(2)}</span><span class="muted">${tr.from_pos} → ${tr.to_pos}</span></div>`
+  ).join("") || `<div class="muted">No position changes.</div>`;
 }
 
 function renderChallenge(task, agents) {
@@ -804,14 +1119,16 @@ function renderLineage(agents) {
     });
   });
 
-  const parts = [];
+  const parts = [
+    `<defs><linearGradient id="edgeFlow" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.75"/><stop offset="100%" stop-color="#a78bfa" stop-opacity="0.85"/></linearGradient><filter id="glow"><feGaussianBlur stdDeviation="2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>`
+  ];
   agents.forEach(a => {
     if (a.parent_id && pos[a.parent_id] && pos[a.agent_id]) {
       const p = pos[a.parent_id], c = pos[a.agent_id];
       const x1 = p.x + nodeW / 2, y1 = p.y + nodeH;
       const x2 = c.x + nodeW / 2, y2 = c.y;
       const my = (y1 + y2) / 2;
-      parts.push(`<path d="M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}" fill="none" stroke="#484f58" stroke-width="1.5"/>`);
+      parts.push(`<path d="M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}" fill="none" stroke="url(#edgeFlow)" stroke-width="2" filter="url(#glow)"/>`);
       if (a.mutation_operator) {
         parts.push(`<text x="${(x1+x2)/2}" y="${my-3}" text-anchor="middle" fill="#8b949e" font-size="10">${esc(opLabel(a.mutation_operator))}</text>`);
       }
@@ -1033,6 +1350,24 @@ def _make_handler(base_dir: Path):
                     return
                 events = load_events_after(target, after_id=after_id, limit=limit) if target else []
                 self._send_json({"events": events})
+                return
+
+            if parsed.path == "/api/backtest":
+                try:
+                    target = _resolve_target_run_dir(base_dir, run_name)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                agent_id = qs.get("agent", [""])[0]
+                if not agent_id:
+                    self._send_json({"error": "missing agent parameter"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    payload = compute_agent_backtest_timeline(target or base_dir, agent_id)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(payload)
                 return
 
             self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
