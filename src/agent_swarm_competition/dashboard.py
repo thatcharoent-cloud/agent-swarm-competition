@@ -216,15 +216,41 @@ def load_run_state(run_dir: Path, event_limit: int = 300) -> dict[str, Any]:
             """
         ).fetchall()
 
+        model_rows = conn.execute(
+            "SELECT agent_id, payload_json FROM events WHERE event_type = 'agent_evaluated' ORDER BY id ASC"
+        ).fetchall()
+        models_by_agent: dict[str, str] = {}
+        for mr in model_rows:
+            pl = _safe_json_loads(mr["payload_json"], {})
+            if isinstance(pl, dict) and pl.get("model"):
+                models_by_agent[str(mr["agent_id"])] = str(pl["model"])
+
+        run_resolved = run_path.resolve()
         agents: list[dict[str, Any]] = []
         for row in agent_rows:
             g_entry = genomes.get(row["genome_id"], {})
+            g_data = g_entry.get("data", {})
+            hp_model = (g_data.get("hyperparams") or {}).get("model") if isinstance(g_data, dict) else None
+            model_name = models_by_agent.get(row["agent_id"]) or hp_model
+
+            sol_code = ""
+            ws_raw = row["workspace_path"]
+            if ws_raw:
+                try:
+                    sol_path = (Path(ws_raw) / "solution.py").resolve()
+                    if str(sol_path).startswith(str(run_resolved)) and sol_path.is_file():
+                        sol_code = sol_path.read_text(encoding="utf-8", errors="replace")[:6000]
+                except OSError:
+                    sol_code = ""
+
             agents.append(
                 {
                     "agent_id": row["agent_id"],
                     "genome_id": row["genome_id"],
                     "genome_hash": g_entry.get("content_hash"),
-                    "genome": g_entry.get("data", {}),
+                    "genome": g_data,
+                    "model": model_name,
+                    "solution_code": sol_code,
                     "status": row["status"],
                     "steps": int(row["steps"]),
                     "tokens_used": int(row["tokens_used"]),
@@ -596,6 +622,13 @@ const EVT_LABELS = {
   run_started: "Run started",
   run_finished: "Finished",
 };
+function shortModel(m) {
+  if (!m) return "";
+  const s = String(m).split("/").pop();
+  if (s.includes("gemini")) return "gemini";
+  if (s.includes("deepseek")) return "deepseek";
+  return s.slice(0, 12);
+}
 function opLabel(op) { return OP_LABELS[op] || op || "Seed"; }
 function deathLabel(r) { return DEATH_LABELS[r] || r || "-"; }
 function evtLabel(t) { return EVT_LABELS[t] || t; }
@@ -732,7 +765,7 @@ function renderChallenge(task, agents) {
       ? `Out (${actualPct}%)`
       : `${actualPct}%`;
     return `<div class="race-lane" data-id="${esc(a.agent_id)}" title="Click to inspect ${esc(a.agent_id)}">
-      <div class="mono" style="font-size:11px;white-space:nowrap">${esc(a.agent_id)} <span class="pill">I${a.island_id ?? 0}</span></div>
+      <div class="mono" style="font-size:11px;white-space:nowrap">${esc(a.agent_id)}${a.model ? ` <span class="pill">${esc(shortModel(a.model))}</span>` : ` <span class="pill">I${a.island_id ?? 0}</span>`}</div>
       <div class="race-track"><div class="race-fill ${cls}" style="width:${barPct}%"></div><div class="race-gate">${gate}</div></div>
       <div class="race-note">${esc(note)}</div>
     </div>`;
@@ -835,6 +868,7 @@ function renderInspector(a, scoresByAgent) {
       <div><span class="muted">Status:</span> <strong>${esc(a.status)}</strong></div>
       <div><span class="muted">Gen:</span> ${a.generation}</div>
       <div><span class="muted">Island:</span> I${a.island_id ?? 0}</div>
+      ${a.model ? `<div style="grid-column:1/-1"><span class="muted">Model:</span> <span class="mono">${esc(a.model)}</span></div>` : ""}
       <div><span class="muted">Parent:</span> <span class="mono">${esc(a.parent_id || "seed")}</span>${diff && diff.secondary_parent_id ? ` × <span class="mono">${esc(diff.secondary_parent_id)}</span>` : ""}</div>
       <div><span class="muted">Steps:</span> ${a.steps}</div>
       <div><span class="muted">Tokens/USD:</span> ${a.tokens_used} / ${fmtUsd(a.usd_used)}</div>
@@ -844,6 +878,7 @@ function renderInspector(a, scoresByAgent) {
     </div>
     <div class="kpi-label">Score History</div>${spark}
     <div class="kpi-label" style="margin-top:8px">Strategy</div><pre>${esc(g.strategy || "(none)")}</pre>
+    ${a.solution_code ? `<div class="kpi-label">Submitted Code (solution.py)</div><pre style="max-height:200px">${esc(a.solution_code)}</pre>` : ""}
     ${diff ? `<div class="kpi-label">Change (${esc(opLabel(diff.operator))})</div><pre>${esc(diff.description)}\n${esc(diff.patch || "")}</pre>` : ""}
     ${g.mutation_prompt ? `<div class="kpi-label">Mutation Prompt</div><pre>${esc(g.mutation_prompt)}</pre>` : ""}
     ${g.memory_summary ? `<div class="kpi-label">Memory</div><pre>${esc(g.memory_summary)}</pre>` : ""}
@@ -901,7 +936,7 @@ function renderAgentsTable(agents) {
   const sorted = [...agents].sort((a, b) => (b.best_score - a.best_score) || (a.generation - b.generation));
   document.getElementById("agents-tbody").innerHTML = sorted.map(a => `
     <tr class="clickable" data-id="${esc(a.agent_id)}">
-      <td class="mono">${esc(a.agent_id)}</td>
+      <td class="mono">${esc(a.agent_id)}${a.model ? ` <span class="pill">${esc(shortModel(a.model))}</span>` : ""}</td>
       <td class="mono muted">${esc(a.root_id)}</td>
       <td><span class="pill">I${a.island_id ?? 0}</span></td>
       <td>${a.generation}</td>

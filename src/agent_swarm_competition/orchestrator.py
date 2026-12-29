@@ -102,7 +102,7 @@ class SwarmOrchestrator:
                     )
                 ],
                 memory_summary="",
-                hyperparams={"temperature": round(0.3 + 0.15 * (i % 4), 2), "max_tokens_per_step": 2000},
+                hyperparams={"temperature": round(0.3 + 0.15 * (i % 4), 2), "max_tokens_per_step": 4000},
             )
             self.validator.assert_valid(genome)
             ws = self.workspaces_dir / agent_id
@@ -385,6 +385,12 @@ class SwarmOrchestrator:
                             "solved_visible": ev.solved,
                             "violations": ev.violations,
                             "evidence": ev.evidence,
+                            "model": (
+                                self.provider.model_for_agent(ag)
+                                if hasattr(self.provider, "model_for_agent")
+                                else getattr(self.provider, "model", "mock")
+                            ),
+                            "rationale": act.rationale,
                         },
                     )
 

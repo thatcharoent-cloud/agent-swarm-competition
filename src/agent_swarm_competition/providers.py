@@ -20,6 +20,8 @@ class LLMResponse(BaseModel):
     tokens_used: int = 0
     usd_cost: float = 0.0
     model: str = "mock"
+    finish_reason: str = "stop"
+    truncated: bool = False
 
 
 class LLMProvider(ABC):
@@ -142,7 +144,16 @@ class LiteLLMProvider(LLMProvider):
             await budget.release(reservation)
             raise
 
-        text = resp.choices[0].message.content or ""
+        choice = resp.choices[0]
+        msg = choice.message
+        finish_reason = str(getattr(choice, "finish_reason", "stop") or "stop")
+        text = msg.content or ""
+        if not text.strip():
+            # Reasoning models (e.g., DeepSeek on OpenRouter) may emit reasoning_content
+            # with empty content when hitting token limits or stopping after thinking.
+            reasoning = getattr(msg, "reasoning_content", None) or ""
+            if "```python" in reasoning:
+                text = reasoning
         usage = getattr(resp, "usage", None)
         tokens = int(getattr(usage, "total_tokens", 0) or 0)
         if tokens <= 0:
@@ -151,7 +162,14 @@ class LiteLLMProvider(LLMProvider):
         usd = self._resolve_usd_cost(litellm, resp, tokens)
         # 3. Reconcile actual usage (refunds unused reserved tokens/USD).
         await budget.reconcile(reservation, actual_tokens=tokens, actual_usd=usd)
-        return LLMResponse(text=text, tokens_used=tokens, usd_cost=usd, model=self.model)
+        return LLMResponse(
+            text=text,
+            tokens_used=tokens,
+            usd_cost=usd,
+            model=self.model,
+            finish_reason=finish_reason,
+            truncated=(finish_reason == "length"),
+        )
 
     @staticmethod
     def _extract_python(text: str) -> str:
@@ -191,9 +209,12 @@ class LiteLLMProvider(LLMProvider):
             consume_step=True,
         )
         code = self._extract_python(res.text)
+        rationale = f"LiteLLM proposal ({self.model.split('/', 1)[-1]})"
+        if res.truncated and not code.strip():
+            rationale += " [truncated: increase max_tokens_per_step]"
         return Action(
             code=code,
-            rationale="LiteLLM proposal",
+            rationale=rationale,
             is_noop=not bool(code.strip()),
             raw_output=res.text,
             tokens_used=res.tokens_used,
