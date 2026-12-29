@@ -214,8 +214,8 @@ class SwarmConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # Population
-    initial_population: int = Field(default=4, ge=2, le=64)
-    max_population: int = Field(default=8, ge=2, le=128)
+    initial_population: int = Field(default=4, ge=1, le=64)
+    max_population: int = Field(default=8, ge=1, le=128)
     min_population: int = Field(default=2, ge=1, le=64)
     max_concurrency: int = Field(default=4, ge=1, le=64)
 

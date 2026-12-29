@@ -46,6 +46,20 @@ class LLMProvider(ABC):
         """Produce a distilled memory_summary update for self-improvement or cloning."""
 
 
+_DEFAULT_MODEL_USD_PER_1K_TOKENS: dict[str, float] = {
+    "gemini/gemini-2.5-flash": 0.0025,
+    "gemini/gemini-2.0-flash": 0.0005,
+    "gemini/gemini-2.5-flash-lite": 0.0005,
+    "openrouter/google/gemini-3.5-flash-lite": 0.0025,
+    "openrouter/google/gemini-3.8-flash": 0.0042,
+    "openrouter/google/gemini-2.5-flash": 0.0025,
+    "openrouter/google/gemini-2.0-flash-001": 0.0005,
+    "openrouter/google/gemini-2.5-flash-lite": 0.0005,
+    "openrouter/deepseek/deepseek-v4.1-flash-1214": 0.0001,
+    "gpt-4o-mini": 0.0008,
+}
+
+
 class LiteLLMProvider(LLMProvider):
     """Live multi-provider LLM client backed by LiteLLM with pre-call BudgetLedger metering."""
 
@@ -54,10 +68,18 @@ class LiteLLMProvider(LLMProvider):
         model: str = "gpt-4o-mini",
         estimated_usd_per_call: float = 0.002,
         usd_per_1k_tokens: float = 0.0,
+        timeout_sec: float = 60.0,
+        num_retries: int = 2,
     ) -> None:
         self.model = model
         self.estimated_usd_per_call = estimated_usd_per_call
-        self.usd_per_1k_tokens = usd_per_1k_tokens
+        self.usd_per_1k_tokens = (
+            usd_per_1k_tokens
+            if usd_per_1k_tokens > 0.0
+            else _DEFAULT_MODEL_USD_PER_1K_TOKENS.get(model, 0.0)
+        )
+        self.timeout_sec = max(1.0, float(timeout_sec))
+        self.num_retries = max(0, int(num_retries))
 
     def estimate_call_tokens(self, messages: list[dict[str, str]], max_tokens: int) -> int:
         """Worst-case per-call token estimate = prompt tokens (~4 chars/token) + request max_tokens."""
@@ -68,6 +90,20 @@ class LiteLLMProvider(LLMProvider):
     def estimate_call_usd(self, estimated_tokens: int) -> float:
         scaled = self.usd_per_1k_tokens * estimated_tokens / 1000.0
         return max(self.estimated_usd_per_call, scaled)
+
+    def _resolve_usd_cost(self, litellm_mod, resp, tokens: int) -> float:
+        """Compute USD cost via LiteLLM pricing, with conservative fallback if unavailable/zero."""
+        usd = 0.0
+        try:
+            usd = float(litellm_mod.completion_cost(completion_response=resp) or 0.0)
+        except Exception:
+            usd = 0.0
+        if usd <= 0.0 and tokens > 0:
+            if self.usd_per_1k_tokens > 0.0:
+                usd = self.usd_per_1k_tokens * tokens / 1000.0
+            else:
+                usd = self.estimated_usd_per_call
+        return max(0.0, usd)
 
     async def _acompletion(
         self,
@@ -99,6 +135,8 @@ class LiteLLMProvider(LLMProvider):
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    timeout=self.timeout_sec,
+                    num_retries=self.num_retries,
                 )
         except BaseException:
             await budget.release(reservation)
@@ -107,13 +145,10 @@ class LiteLLMProvider(LLMProvider):
         text = resp.choices[0].message.content or ""
         usage = getattr(resp, "usage", None)
         tokens = int(getattr(usage, "total_tokens", 0) or 0)
-        try:
-            usd = float(litellm.completion_cost(completion_response=resp))
-        except Exception:
-            usd = 0.0
         if tokens <= 0:
             # Unknown usage: conservatively book the full reservation.
             tokens = est_tokens
+        usd = self._resolve_usd_cost(litellm, resp, tokens)
         # 3. Reconcile actual usage (refunds unused reserved tokens/USD).
         await budget.reconcile(reservation, actual_tokens=tokens, actual_usd=usd)
         return LLMResponse(text=text, tokens_used=tokens, usd_cost=usd, model=self.model)

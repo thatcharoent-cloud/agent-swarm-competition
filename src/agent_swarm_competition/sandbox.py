@@ -261,6 +261,7 @@ class DockerSandbox(Sandbox):
         cmd += [
             "--network=none",
             "--read-only",
+            "--cap-drop=ALL",
             f"--cpus={self.cpus}",
             f"--memory={self.memory}",
             f"--pids-limit={self.pids_limit}",

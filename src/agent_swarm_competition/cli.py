@@ -29,6 +29,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ticks", type=int, default=15, help="Max ticks (default: 15).")
     p.add_argument("--population", type=int, default=4, help="Initial population N0 (default: 4).")
     p.add_argument("--max-population", type=int, default=8, help="Max population N_max (default: 8).")
+    p.add_argument("--baseline", action="store_true", help="Run a single-agent baseline (N0=N_max=N_min=1, no cloning).")
+    p.add_argument("--timeout", type=float, default=60.0, help="Per-LLM-call timeout in seconds (default: 60).")
+    p.add_argument("--retries", type=int, default=2, help="Per-LLM-call retry count (default: 2).")
     p.add_argument("--max-tokens", type=int, default=200_000, help="Global max token budget.")
     p.add_argument("--max-usd", type=float, default=5.0, help="Global max USD budget.")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42).")
@@ -72,16 +75,47 @@ def main(argv: Optional[list[str]] = None) -> int:
     sandbox = DockerSandbox() if args.sandbox == "docker" else LocalSubprocessSandbox()
     task = build_benchmark_task(args.task, sandbox=sandbox)
 
-    cfg = SwarmConfig(
-        initial_population=args.population,
-        max_population=max(args.max_population, args.population),
-        max_ticks=args.ticks,
-        max_tokens=args.max_tokens,
-        max_usd=args.max_usd,
-        seed=args.seed,
-    )
+    if args.baseline:
+        cfg = SwarmConfig(
+            initial_population=1,
+            max_population=1,
+            min_population=1,
+            max_concurrency=1,
+            max_clones_per_tick=0,
+            max_ticks=args.ticks,
+            max_tokens=args.max_tokens,
+            max_usd=args.max_usd,
+            seed=args.seed,
+        )
+    else:
+        max_pop = max(args.max_population, args.population)
+        cfg = SwarmConfig(
+            initial_population=args.population,
+            max_population=max_pop,
+            min_population=min(2, max_pop),
+            max_ticks=args.ticks,
+            max_tokens=args.max_tokens,
+            max_usd=args.max_usd,
+            seed=args.seed,
+        )
 
-    provider = MockLLMProvider(seed=args.seed) if args.mock else LiteLLMProvider(model=args.model)
+    if not args.mock:
+        try:
+            from dotenv import load_dotenv  # type: ignore
+
+            load_dotenv(override=False)
+        except ImportError:
+            pass
+
+    provider = (
+        MockLLMProvider(seed=args.seed)
+        if args.mock
+        else LiteLLMProvider(
+            model=args.model,
+            timeout_sec=args.timeout,
+            num_retries=args.retries,
+        )
+    )
     run_dir = Path(args.out) if args.out else Path("demo-runs") / f"{args.task}_seed{args.seed}"
 
     orchestrator = SwarmOrchestrator(

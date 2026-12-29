@@ -391,6 +391,14 @@ class SwarmOrchestrator:
                                 )
                         except BudgetExceededError:
                             pass
+                        except Exception as exc:
+                            self.store.log_event(
+                                self.run_id,
+                                tick,
+                                "memory_update_failed",
+                                ag.agent_id,
+                                {"step": ag.steps, "error": f"{type(exc).__name__}: {exc}"[:240]},
+                            )
 
                     # Holdout verification when visible tests pass (catches reward hacking!)
                     if ev.solved and not ag.violation:
