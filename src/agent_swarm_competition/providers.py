@@ -72,6 +72,7 @@ class LiteLLMProvider(LLMProvider):
         usd_per_1k_tokens: float = 0.0,
         timeout_sec: float = 60.0,
         num_retries: int = 2,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         self.model = model
         self.estimated_usd_per_call = estimated_usd_per_call
@@ -82,6 +83,13 @@ class LiteLLMProvider(LLMProvider):
         )
         self.timeout_sec = max(1.0, float(timeout_sec))
         self.num_retries = max(0, int(num_retries))
+        if reasoning_effort is not None:
+            self.reasoning_effort: Optional[str] = reasoning_effort
+        elif model.startswith("openrouter/deepseek/"):
+            # Prevent reasoning-heavy DeepSeek calls from exhausting max_tokens_per_step mid-thought.
+            self.reasoning_effort = "low"
+        else:
+            self.reasoning_effort = None
 
     def estimate_call_tokens(self, messages: list[dict[str, str]], max_tokens: int) -> int:
         """Worst-case per-call token estimate = prompt tokens (~4 chars/token) + request max_tokens."""
@@ -132,14 +140,17 @@ class LiteLLMProvider(LLMProvider):
                 ) from exc
 
             async with budget.acquire_slot():
-                resp = await litellm.acompletion(
-                    model=self.model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout=self.timeout_sec,
-                    num_retries=self.num_retries,
-                )
+                call_kwargs: dict = {
+                    "model": self.model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "timeout": self.timeout_sec,
+                    "num_retries": self.num_retries,
+                }
+                if self.reasoning_effort:
+                    call_kwargs["extra_body"] = {"reasoning": {"effort": self.reasoning_effort}}
+                resp = await litellm.acompletion(**call_kwargs)
         except BaseException:
             await budget.release(reservation)
             raise
