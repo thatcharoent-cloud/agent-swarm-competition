@@ -223,6 +223,70 @@ class LiteLLMProvider(LLMProvider):
         return res.text.strip()[: constitution.max_memory_summary_chars]
 
 
+class MultiModelProvider(LLMProvider):
+    """Routes competing agents across multiple LLM models within the same swarm.
+
+    Different seed lineages are deterministically assigned models from ``models``
+    (round-robin via hash of ``agent.lineage.root_id``), so heterogeneous models
+    (e.g. Gemini + DeepSeek on OpenRouter) compete and cross over under one shared
+    ``BudgetLedger`` with identical pre-call caps.
+    """
+
+    def __init__(
+        self,
+        models: list[str],
+        timeout_sec: float = 60.0,
+        num_retries: int = 2,
+        estimated_usd_per_call: float = 0.002,
+    ) -> None:
+        cleaned = [m.strip() for m in models if m and m.strip()]
+        if not cleaned:
+            raise ValueError("MultiModelProvider requires at least one model name")
+        self.models = cleaned
+        self._providers: dict[str, LiteLLMProvider] = {
+            m: LiteLLMProvider(
+                model=m,
+                estimated_usd_per_call=estimated_usd_per_call,
+                timeout_sec=timeout_sec,
+                num_retries=num_retries,
+            )
+            for m in cleaned
+        }
+
+    def model_for_agent(self, agent: Agent) -> str:
+        explicit = agent.genome.hyperparams.get("model")
+        if isinstance(explicit, str) and explicit in self._providers:
+            return explicit
+        h = int(hashlib.sha256(agent.agent_id.encode("utf-8")).hexdigest()[:8], 16)
+        return self.models[h % len(self.models)]
+
+    async def propose_action(
+        self,
+        constitution: Constitution,
+        agent: Agent,
+        observation: str,
+        budget: BudgetLedger,
+    ) -> Action:
+        model_name = self.model_for_agent(agent)
+        action = await self._providers[model_name].propose_action(
+            constitution, agent, observation, budget
+        )
+        short = model_name.split("/", 1)[-1]
+        return action.model_copy(update={"rationale": f"{action.rationale} [{short}]"})
+
+    async def summarize_memory(
+        self,
+        constitution: Constitution,
+        agent: Agent,
+        recent_evidence: str,
+        budget: BudgetLedger,
+    ) -> str:
+        model_name = self.model_for_agent(agent)
+        return await self._providers[model_name].summarize_memory(
+            constitution, agent, recent_evidence, budget
+        )
+
+
 # ---------------------------------------------------------------------------
 # Deterministic MockLLMProvider ($0 cost) with realistic evolutionary progression
 # ---------------------------------------------------------------------------

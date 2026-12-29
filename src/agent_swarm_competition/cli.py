@@ -10,7 +10,7 @@ from typing import Optional
 
 from .benchmarks import build_benchmark_task, list_benchmarks
 from .orchestrator import SwarmOrchestrator
-from .providers import LiteLLMProvider, MockLLMProvider
+from .providers import LiteLLMProvider, MockLLMProvider, MultiModelProvider
 from .sandbox import DockerSandbox, LocalSubprocessSandbox
 from .schemas import SwarmConfig
 
@@ -24,6 +24,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task", default="lru_cache", help="Benchmark task name (default: lru_cache).")
     p.add_argument("--mock", action="store_true", help="Use deterministic $0 MockLLMProvider (recommended for demos/tests).")
     p.add_argument("--model", default="gpt-4o-mini", help="LiteLLM model name when not using --mock.")
+    p.add_argument(
+        "--models",
+        default=None,
+        help="Comma-separated list of LiteLLM models for a heterogeneous multi-model swarm (overrides --model).",
+    )
     p.add_argument("--sandbox", choices=["local", "docker"], default="local", help="Execution sandbox backend.")
     p.add_argument("--out", default=None, help="Output directory for SQLite DB, JSONL log, and Mermaid lineage report.")
     p.add_argument("--ticks", type=int, default=15, help="Max ticks (default: 15).")
@@ -107,15 +112,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         except ImportError:
             pass
 
-    provider = (
-        MockLLMProvider(seed=args.seed)
-        if args.mock
-        else LiteLLMProvider(
+    if args.mock:
+        provider = MockLLMProvider(seed=args.seed)
+    elif args.models:
+        model_list = [m.strip() for m in args.models.split(",") if m.strip()]
+        provider = MultiModelProvider(
+            models=model_list,
+            timeout_sec=args.timeout,
+            num_retries=args.retries,
+        )
+    else:
+        provider = LiteLLMProvider(
             model=args.model,
             timeout_sec=args.timeout,
             num_retries=args.retries,
         )
-    )
     run_dir = Path(args.out) if args.out else Path("demo-runs") / f"{args.task}_seed{args.seed}"
 
     orchestrator = SwarmOrchestrator(
