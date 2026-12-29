@@ -324,6 +324,25 @@ def load_run_state(run_dir: Path, event_limit: int = 300) -> dict[str, Any]:
         holdouts = [a["holdout_score"] for a in agents if a["holdout_score"] is not None]
         best_holdout = max(holdouts) if holdouts else None
 
+        task_name = run_data.get("task_name") if run_data else None
+        task_info: dict[str, Any] = {"name": task_name, "title": task_name or "Unknown Task", "goal": "", "rubric": ""}
+        if task_name:
+            try:
+                from .benchmarks import BENCHMARKS
+
+                spec = BENCHMARKS.get(task_name)
+                if spec is not None:
+                    task_info = {
+                        "name": spec.name,
+                        "title": spec.title,
+                        "goal": spec.goal_text,
+                        "rubric": spec.rubric,
+                        "visible_cases": len(spec.visible_cases),
+                        "holdout_cases": len(spec.holdout_cases),
+                    }
+            except Exception:
+                pass
+
         metrics = {
             "ticks_completed": ticks_completed,
             "total_agents": len(agents),
@@ -351,6 +370,7 @@ def load_run_state(run_dir: Path, event_limit: int = 300) -> dict[str, Any]:
                 "holdout_verified": bool(run_data.get("holdout_verified")) if run_data else False,
             },
             "config": config,
+            "task": task_info,
             "summary": summary,
             "metrics": metrics,
             "budget": budget,
@@ -424,7 +444,7 @@ _DASHBOARD_HTML = """<!doctype html>
   .bar-fill.crit { background: var(--red); }
   .grid-2 { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
   @media (max-width: 1024px) { .grid-2 { grid-template-columns: 1fr; } }
-  .panel-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; }
+  .panel-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   #lineage-wrap { overflow: auto; min-height: 260px; max-height: 440px; background: #0b0f14; border: 1px solid var(--border); border-radius: 6px; }
   .node rect { cursor: pointer; stroke-width: 1.5; }
   .node.selected rect { stroke: var(--accent) !important; stroke-width: 3; }
@@ -438,6 +458,21 @@ _DASHBOARD_HTML = """<!doctype html>
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
   .story { background: #131d2b; border: 1px solid #2b4162; border-radius: 8px; padding: 10px 14px; font-size: 13px; line-height: 1.5; }
   .story strong { color: #fff; }
+  .challenge-grid { display: grid; grid-template-columns: 1.2fr 1.8fr; gap: 14px; }
+  @media (max-width: 1024px) { .challenge-grid { grid-template-columns: 1fr; } }
+  .loop-strip { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .loop-step { font-size: 11px; padding: 3px 8px; border-radius: 6px; background: #0b0f14; border: 1px solid var(--border); color: var(--muted); }
+  .loop-step strong { color: var(--text); }
+  .race-lane { display: grid; grid-template-columns: 118px 1fr 110px; align-items: center; gap: 10px; padding: 4px 0; cursor: pointer; }
+  .race-lane:hover { background: #1f2630; border-radius: 6px; }
+  .race-track { position: relative; height: 20px; background: #0b0f14; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+  .race-fill { height: 100%; border-radius: 999px; transition: width 0.3s ease; }
+  .race-fill.winner { background: linear-gradient(90deg, #1f6feb, #3fb950); }
+  .race-fill.alive { background: linear-gradient(90deg, #1f6feb, #39c5cf); }
+  .race-fill.dead { background: #6e2f33; }
+  .race-fill.hack { background: linear-gradient(90deg, #9e6a03, #d29922); }
+  .race-gate { position: absolute; right: 0; top: 0; bottom: 0; width: 22px; background: rgba(255,255,255,0.06); border-left: 2px dashed #484f58; display: flex; align-items: center; justify-content: center; font-size: 11px; }
+  .race-note { font-size: 11px; text-align: right; color: var(--muted); white-space: nowrap; }
   .pill { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; border: 1px solid var(--border); background: #21262d; color: var(--muted); margin-left: 4px; }
   .events { max-height: 260px; overflow: auto; font-size: 12px; }
   .evt { padding: 5px 6px; border-bottom: 1px solid #21262d; display: flex; gap: 8px; align-items: baseline; }
@@ -465,6 +500,22 @@ _DASHBOARD_HTML = """<!doctype html>
 </header>
 <main>
   <section id="story" class="story">Loading run summary...</section>
+  <section class="challenge-grid">
+    <div class="card">
+      <div class="panel-title"><span>What They Are Competing On</span><span id="task-badge" class="pill mono">task</span></div>
+      <div id="challenge-body" class="muted">Select a run to see the challenge goal and anti-cheat test gates.</div>
+      <div class="loop-strip">
+        <span class="loop-step"><strong>1.</strong> Write Python</span>
+        <span class="loop-step"><strong>2.</strong> Visible tests</span>
+        <span class="loop-step"><strong>3.</strong> Hidden gate</span>
+        <span class="loop-step"><strong>4.</strong> Cut &amp; clone</span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="panel-title"><span>Competition Race Track</span><span class="muted">0% → 100% visible + 🔒 hidden test gate</span></div>
+      <div id="race-board"><div class="muted">No agents yet.</div></div>
+    </div>
+  </section>
   <section class="kpis" id="kpis"></section>
   <section class="bars" id="bars"></section>
   <section class="grid-2">
@@ -561,6 +612,7 @@ function evtSentence(e) {
   if (e.event_type === "holdout_verified") return `${who} hidden test check: ${p.holdout_passed ? "PASSED" : "FAILED"} (${Number(p.holdout_score || 0).toFixed(2)})`;
   if (e.event_type === "agent_evaluated") return `${who} scored ${Number(p.score || 0).toFixed(2)} (best ${Number(p.best_score || 0).toFixed(2)})`;
   if (e.event_type === "agent_spawned") return `${who} joined Island ${p.island_id ?? 0}`;
+  if (e.event_type === "tick_started") return `${p.alive_count ?? "?"} agents competing this round`;
   if (e.event_type === "run_finished") return `Run ended: ${esc(p.termination_reason || "done")}`;
   return `${who} ${esc(JSON.stringify(p).slice(0, 90))}`;
 }
@@ -637,11 +689,57 @@ function render(s) {
     const winner = agents.find(a => a.status === "winner");
     selectedAgentId = (winner || agents[0]).agent_id;
   }
+  renderChallenge(s.task || {}, agents);
   renderLineage(agents);
   renderInspector(agents.find(a => a.agent_id === selectedAgentId), s.scores_by_agent || {});
   renderScores(agents, s.scores_by_agent || {});
   renderEvents(s.events || []);
   renderAgentsTable(agents);
+}
+
+function renderChallenge(task, agents) {
+  const badge = document.getElementById("task-badge");
+  badge.textContent = task.name || "task";
+  const body = document.getElementById("challenge-body");
+  const goalShort = (task.goal || "").split("\\n").slice(0, 4).join("\\n");
+  const testsLine = (task.visible_cases != null)
+    ? `<div style="margin-top:6px;font-size:11px"><span class="pill">${task.visible_cases} visible test${task.visible_cases === 1 ? "" : "s"}</span> <span class="pill">🔒 ${task.holdout_cases} hidden test${task.holdout_cases === 1 ? "" : "s"}</span></div>`
+    : "";
+  body.innerHTML = `<div style="font-size:14px;font-weight:600;color:#fff;margin-bottom:4px">${esc(task.title || task.name || "Unknown Challenge")}</div>`
+    + `<pre style="max-height:110px;margin:4px 0">${esc(goalShort || task.rubric || "No challenge description available.")}</pre>`
+    + testsLine;
+
+  const board = document.getElementById("race-board");
+  if (!agents.length) {
+    board.innerHTML = `<div class="muted">No agents yet.</div>`;
+    return;
+  }
+  const ranked = [...agents].sort((a, b) => {
+    const rank = x => (x.status === "winner" ? 3 : x.status === "alive" ? 2 : 1);
+    return (rank(b) - rank(a)) || (b.best_score - a.best_score) || ((b.holdout_score ?? -1) - (a.holdout_score ?? -1));
+  }).slice(0, 10);
+  board.innerHTML = ranked.map(a => {
+    const actualPct = Math.round(Math.max(0, Math.min(1, a.best_score)) * 100);
+    const barPct = Math.max(2, actualPct);
+    const hackFailed = a.best_score >= 0.999 && a.holdout_score != null && !a.holdout_passed;
+    const cls = a.status === "winner" ? "winner" : hackFailed ? "hack" : a.status === "dead" ? "dead" : "alive";
+    const gate = a.status === "winner" ? "🏆" : hackFailed ? "⚠" : a.holdout_passed ? "✓" : "🔒";
+    const note = a.status === "winner"
+      ? `Winner! (${actualPct}%)`
+      : hackFailed
+      ? `Shortcut! h:${Math.round(a.holdout_score * 100)}%`
+      : a.status === "dead"
+      ? `Out (${actualPct}%)`
+      : `${actualPct}%`;
+    return `<div class="race-lane" data-id="${esc(a.agent_id)}" title="Click to inspect ${esc(a.agent_id)}">
+      <div class="mono" style="font-size:11px;white-space:nowrap">${esc(a.agent_id)} <span class="pill">I${a.island_id ?? 0}</span></div>
+      <div class="race-track"><div class="race-fill ${cls}" style="width:${barPct}%"></div><div class="race-gate">${gate}</div></div>
+      <div class="race-note">${esc(note)}</div>
+    </div>`;
+  }).join("");
+  board.querySelectorAll(".race-lane").forEach(el => {
+    el.addEventListener("click", () => { selectedAgentId = el.getAttribute("data-id"); render(lastState); });
+  });
 }
 
 function renderLineage(agents) {
@@ -657,7 +755,7 @@ function renderLineage(agents) {
     byGen.get(a.generation).push(a);
   });
   const gens = [...byGen.keys()].sort((a, b) => a - b);
-  const nodeW = 164, nodeH = 58, gapX = 28, gapY = 54, pad = 24;
+  const nodeW = 190, nodeH = 58, gapX = 24, gapY = 54, pad = 24;
   const maxCols = Math.max(...gens.map(g => byGen.get(g).length));
   const width = Math.max(680, pad * 2 + maxCols * (nodeW + gapX));
   const height = Math.max(240, pad * 2 + gens.length * (nodeH + gapY));
@@ -725,7 +823,12 @@ function renderInspector(a, scoresByAgent) {
       const y = h - 4 - Math.max(0, Math.min(1, p.best_so_far)) * (h - 8);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     }).join(" ");
-    return `<svg width="${w}" height="${h}" style="background:#0b0f14;border:1px solid var(--border);border-radius:4px"><polyline fill="none" stroke="#39c5cf" stroke-width="2" points="${coords}"/></svg>`;
+    const dots = pts.map((p, i) => {
+      const x = pts.length === 1 ? w / 2 : (i / (pts.length - 1)) * (w - 8) + 4;
+      const y = h - 4 - Math.max(0, Math.min(1, p.best_so_far)) * (h - 8);
+      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3" fill="#39c5cf"/>`;
+    }).join("");
+    return `<svg width="${w}" height="${h}" style="background:#0b0f14;border:1px solid var(--border);border-radius:4px"><polyline fill="none" stroke="#39c5cf" stroke-width="2" points="${coords}"/>${dots}</svg>`;
   })() : `<span class="muted">no score points</span>`;
   body.innerHTML = `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
