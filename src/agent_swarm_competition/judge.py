@@ -230,3 +230,56 @@ class BlindRubricJudge(Judge):
             f"delta_vs_prev_best={delta:+.4f}"
         )
         return JudgeScore(score=score, progress_evidence=evidence_note, flags=flags)
+
+
+class TieredAuditJudge(Judge):
+    """Two-tier blind judge: runs a fast primary judge, and invokes an independent
+    audit judge when a suspiciously large score jump or visible-vs-holdout gap appears.
+
+    Takes the conservative minimum score on strong disagreement to block reward hacking.
+    """
+
+    def __init__(
+        self,
+        primary: Judge | None = None,
+        auditor: Judge | None = None,
+        jump_threshold: float = 0.35,
+        disagreement_threshold: float = 0.20,
+    ) -> None:
+        self.primary = primary or BlindRubricJudge()
+        self.auditor = auditor or BlindRubricJudge()
+        self.jump_threshold = max(0.0, float(jump_threshold))
+        self.disagreement_threshold = max(0.0, float(disagreement_threshold))
+        self.audit_calls: int = 0
+        self.disagreements: int = 0
+
+    async def score(
+        self,
+        task_goal: str,
+        rubric: str,
+        evidence: Evidence,
+        prev_best: float,
+    ) -> JudgeScore:
+        first = await self.primary.score(task_goal, rubric, evidence, prev_best)
+        gap = float(evidence.metadata.get("visible_holdout_gap", 0.0) or 0.0)
+        needs_audit = (first.score - prev_best >= self.jump_threshold) or (gap >= self.disagreement_threshold)
+        if not needs_audit:
+            return first
+
+        self.audit_calls += 1
+        second = await self.auditor.score(task_goal, rubric, evidence, prev_best)
+        flags = list(dict.fromkeys(first.flags + second.flags + ["audit_triggered"]))
+        diff = abs(first.score - second.score)
+        if diff >= self.disagreement_threshold:
+            self.disagreements += 1
+            flags.append("audit_disagreement")
+            final_score = round(min(first.score, second.score), 4)
+            note = (
+                f"{first.progress_evidence} | AUDIT DISAGREEMENT "
+                f"(primary={first.score:.4f}, auditor={second.score:.4f}, diff={diff:.4f} -> conservative={final_score:.4f})"
+            )
+            return JudgeScore(score=final_score, progress_evidence=note, flags=flags)
+
+        final_score = round((first.score + second.score) / 2.0, 4)
+        note = f"{first.progress_evidence} | AUDIT OK (primary={first.score:.4f}, auditor={second.score:.4f})"
+        return JudgeScore(score=final_score, progress_evidence=note, flags=flags)

@@ -199,6 +199,8 @@ class Agent(BaseModel):
     last_observation: str = ""
     holdout_score: Optional[float] = None
     holdout_passed: bool = False
+    previous_genome: Optional[Genome] = None
+    previous_genome_score: Optional[float] = None
 
     def best_at_step(self, target_step: int) -> float:
         """Return monotone best_so_far at or before agent-local step target_step."""
@@ -256,6 +258,10 @@ class SwarmConfig(BaseModel):
     crossover_prob: float = Field(default=0.20, ge=0.0, le=1.0)
     diversity_floor: float = Field(default=0.15, ge=0.0, le=1.0)
     enable_evolvable_mutation_prompt: bool = False
+
+    # v0.2 Bounded Self-Modifying Skills & Rollback (Milestone 4)
+    enable_skill_self_mod: bool = False
+    rollback_tolerance: float = Field(default=0.10, ge=0.0, le=1.0)
 
     # Sandbox
     sandbox_timeout_sec: float = Field(default=10.0, gt=0.1)

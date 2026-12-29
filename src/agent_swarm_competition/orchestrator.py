@@ -388,6 +388,32 @@ class SwarmOrchestrator:
                         },
                     )
 
+                    # 3b. AUTOMATIC REGRESSION ROLLBACK for bounded self-modifying skills (Milestone 4)
+                    if ag.previous_genome is not None and ag.previous_genome_score is not None:
+                        if score < ag.previous_genome_score - self.cfg.rollback_tolerance:
+                            rolled_from_id = ag.genome.genome_id
+                            ag.genome = ag.previous_genome
+                            prev_sc = ag.previous_genome_score
+                            ag.previous_genome = None
+                            ag.previous_genome_score = None
+                            self.store.log_event(
+                                self.run_id,
+                                tick,
+                                "genome_rolled_back",
+                                ag.agent_id,
+                                {
+                                    "rolled_from_genome_id": rolled_from_id,
+                                    "restored_genome_id": ag.genome.genome_id,
+                                    "prev_score": prev_sc,
+                                    "regressed_score": score,
+                                    "tolerance": self.cfg.rollback_tolerance,
+                                },
+                            )
+                        else:
+                            # Edit held up without regression — commit by clearing rollback snapshot.
+                            ag.previous_genome = None
+                            ag.previous_genome_score = None
+
                     # 3. SELF-IMPROVE / MEMORY UPDATE (every K_si steps, budget permitting)
                     if ag.steps > 0 and (ag.steps % self.cfg.self_improve_interval == 0):
                         try:
@@ -416,6 +442,31 @@ class SwarmOrchestrator:
                                 ag.agent_id,
                                 {"step": ag.steps, "error": f"{type(exc).__name__}: {exc}"[:240]},
                             )
+
+                        # Optional bounded self-modifying skill edit (diff-validated, rollback-protected).
+                        if self.cfg.enable_skill_self_mod and not ag.violation:
+                            prior = ag.genome
+                            candidate_skill_genome, skill_diff = self.mutation_engine.mutate(
+                                prior,
+                                self.rng,
+                                operator="skill_toggle",
+                            )
+                            if not self.validator.validate(candidate_skill_genome) and skill_diff.operator == "skill_toggle":
+                                ag.previous_genome = prior
+                                ag.previous_genome_score = score
+                                ag.genome = candidate_skill_genome
+                                self.store.log_event(
+                                    self.run_id,
+                                    tick,
+                                    "skill_self_modified",
+                                    ag.agent_id,
+                                    {
+                                        "before_hash": skill_diff.before_hash,
+                                        "after_hash": skill_diff.after_hash,
+                                        "description": skill_diff.description,
+                                        "patch": skill_diff.patch,
+                                    },
+                                )
 
                     # Holdout verification when visible tests pass (catches reward hacking!)
                     if ev.solved and not ag.violation:

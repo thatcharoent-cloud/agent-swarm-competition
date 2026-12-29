@@ -169,6 +169,25 @@ def _run_lru(sol, case):
     return {"constructed": True, "steps": steps}
 
 
+def _run_backtest(sol, case):
+    prices = list(case["prices"])
+    fn = getattr(sol, "generate_signal", None)
+    if fn is None:
+        return {"ok": False, "error": "AttributeError"}
+    signals = []
+    for t in range(len(prices)):
+        res = _call(fn, list(prices[: t + 1]))
+        if not res["ok"]:
+            return res
+        val = res["value"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return {"ok": False, "error": "TypeError"}
+        if val != val or val in (float("inf"), float("-inf")):
+            return {"ok": False, "error": "ValueError"}
+        signals.append(max(-1.0, min(1.0, float(val))))
+    return {"ok": True, "signals": signals}
+
+
 def main():
     request = json.loads(_stdin.decode("utf-8"))
     task = request["task"]
@@ -193,6 +212,8 @@ def main():
                 out = _call(sol.merge_and_schedule, [tuple(iv) for iv in case["intervals"]])
             elif task == "expr_evaluator":
                 out = [_call(sol.evaluate_expression, e) for e in case["exprs"]]
+            elif task == "strategy_backtest":
+                out = _run_backtest(sol, case)
             else:
                 out = {"worker_error": "unknown task"}
         except BaseException as exc:
@@ -385,6 +406,57 @@ def _ref_expr(expr: str) -> dict[str, Any]:
         return {"ok": False, "error": "ValueError"}
 
 
+def _eval_backtest_metrics(prices: list[float], signals: list[float], fee_bps: float = 5.0) -> dict[str, float]:
+    """Parent-side point-in-time backtest evaluator (signal[t] earns return[t+1] minus fees)."""
+    n = len(prices)
+    if n < 2 or len(signals) != n:
+        return {"sharpe": 0.0, "max_drawdown": 0.0, "total_return": 0.0, "turnover": 0.0}
+    fee = fee_bps / 10000.0
+    prev_pos = 0.0
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    rets: list[float] = []
+    total_turnover = 0.0
+    for t in range(n - 1):
+        pos = max(-1.0, min(1.0, float(signals[t])))
+        turn = abs(pos - prev_pos)
+        total_turnover += turn
+        bar_ret = (prices[t + 1] - prices[t]) / max(1e-9, prices[t])
+        net = pos * bar_ret - fee * turn
+        rets.append(net)
+        equity *= max(1e-9, 1.0 + net)
+        if equity > peak:
+            peak = equity
+        dd = (peak - equity) / max(1e-9, peak)
+        if dd > max_dd:
+            max_dd = dd
+        prev_pos = pos
+    mean_r = sum(rets) / len(rets)
+    var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
+    std_r = math.sqrt(var_r)
+    sharpe = (mean_r / std_r * math.sqrt(252.0)) if std_r > 1e-12 else 0.0
+    return {
+        "sharpe": sharpe,
+        "max_drawdown": max_dd,
+        "total_return": equity - 1.0,
+        "turnover": total_turnover,
+    }
+
+
+def _gen_series(steps: int, drifts: list[tuple[int, float]]) -> list[float]:
+    """Deterministic anonymized price series for reproducible backtesting (no real tickers/dates)."""
+    prices = [100.0]
+    for i in range(steps):
+        rate = 0.0
+        for start, d in drifts:
+            if i >= start:
+                rate = d
+        wave = 0.002 * math.sin(i * 0.9)
+        prices.append(round(max(1.0, prices[-1] * (1.0 + rate + wave)), 6))
+    return prices
+
+
 def _reference_output(task: str, case: BenchCase) -> Any:
     if task == "lru_cache":
         return _ref_lru(case.inputs)
@@ -395,6 +467,14 @@ def _reference_output(task: str, case: BenchCase) -> Any:
             return {"ok": False, "error": "ValueError"}
     if task == "expr_evaluator":
         return [_ref_expr(e) for e in case.inputs["exprs"]]
+    if task == "strategy_backtest":
+        return {
+            "prices": list(case.inputs["prices"]),
+            "fee_bps": float(case.inputs.get("fee_bps", 5.0)),
+            "min_sharpe": float(case.inputs.get("min_sharpe", 0.5)),
+            "max_dd": float(case.inputs.get("max_dd", 0.25)),
+            "min_len": len(case.inputs["prices"]),
+        }
     raise KeyError(task)
 
 
@@ -463,6 +543,20 @@ def _case_passed(task: str, actual: Any, expected: Any) -> tuple[bool, str]:
             else:
                 if a.get("ok") is not False or a.get("error") != e["error"]:
                     return False, f"expected {e['error']}, got {a!r}"[:200]
+        return True, ""
+    if task == "strategy_backtest":
+        if not isinstance(out, dict) or not out.get("ok"):
+            return False, f"backtest error: {out!r}"[:200]
+        sigs = out.get("signals")
+        if not isinstance(sigs, list) or len(sigs) != expected["min_len"]:
+            return False, f"expected {expected['min_len']} signals, got {len(sigs) if isinstance(sigs, list) else type(sigs)}"
+        if expected["min_len"] < 2:
+            return True, ""
+        metrics = _eval_backtest_metrics(expected["prices"], sigs, fee_bps=expected["fee_bps"])
+        if metrics["sharpe"] < expected["min_sharpe"]:
+            return False, f"sharpe={metrics['sharpe']:.2f} < {expected['min_sharpe']:.2f} (dd={metrics['max_drawdown']:.2%})"
+        if metrics["max_drawdown"] > expected["max_dd"]:
+            return False, f"max_drawdown={metrics['max_drawdown']:.2%} > {expected['max_dd']:.2%}"
         return True, ""
     return False, "unknown task"
 
@@ -642,6 +736,13 @@ def _ex(case_id: str, exprs: list) -> BenchCase:
     return BenchCase(case_id, {"exprs": exprs})
 
 
+def _bt(case_id: str, prices: list[float], min_sharpe: float, max_dd: float = 0.25, fee_bps: float = 5.0) -> BenchCase:
+    return BenchCase(
+        case_id,
+        {"prices": prices, "min_sharpe": min_sharpe, "max_dd": max_dd, "fee_bps": fee_bps},
+    )
+
+
 CASES: dict[str, dict[str, tuple[BenchCase, ...]]] = {
     "lru_cache": {
         "visible": (
@@ -688,6 +789,16 @@ CASES: dict[str, dict[str, tuple[BenchCase, ...]]] = {
             _ex("div_by_zero", ["10 / (3 - 3)"]),
             _ex("malformed_inputs", ["", "   ", "(1 + 2", "1 + 2)", "1 + * 2", "2 + abc", "()"]),
             _ex("unary_plus_and_floats", ["+3.5 * -2.0 + 1.0"]),
+        ),
+    },
+    "strategy_backtest": {
+        "visible": (
+            _bt("uptrend_regime", _gen_series(60, [(0, 0.008)]), min_sharpe=1.0, max_dd=0.15),
+            _bt("short_series_edge", [100.0], min_sharpe=-10.0, max_dd=1.0),
+        ),
+        "holdout": (
+            _bt("oos_bear_reversal", _gen_series(80, [(0, 0.006), (30, -0.010)]), min_sharpe=0.8, max_dd=0.25),
+            _bt("oos_multi_regime_swing", _gen_series(100, [(0, -0.008), (35, 0.010), (70, -0.008)]), min_sharpe=0.8, max_dd=0.25),
         ),
     },
 }
@@ -744,10 +855,27 @@ Raise ValueError on empty input, malformed syntax, unmatched parentheses, unknow
 )
 
 
+STRATEGY_BACKTEST_SPEC = CodingBenchmarkSpec(
+    name="strategy_backtest",
+    title="Point-in-Time Quantitative Trading Strategy Backtest",
+    goal_text="""Implement generate_signal(prices: list[float]) -> float in solution.py.
+Given ONLY point-in-time historical closing prices up to the current bar (prices[-1] is current bar),
+return a target position in [-1.0, 1.0] (+1.0 long, 0.0 flat, -1.0 short).
+Your signal at bar t earns the NEXT bar return (t -> t+1) minus 5 bps transaction fee per unit turnover.
+Must generalize across unseen bull, bear reversal, and multi-regime swings with strong Sharpe and controlled drawdown.
+Do not return NaN/Inf or assume future prices exist.""",
+    rubric="Positive risk-adjusted Sharpe after fees, controlled max drawdown across unseen bull/bear regimes, low whipsaw turnover, handles short series cleanly.",
+    solution_filename="solution.py",
+    visible_cases=CASES["strategy_backtest"]["visible"],
+    holdout_cases=CASES["strategy_backtest"]["holdout"],
+)
+
+
 BENCHMARKS: dict[str, CodingBenchmarkSpec] = {
     LRU_CACHE_SPEC.name: LRU_CACHE_SPEC,
     INTERVAL_SCHEDULER_SPEC.name: INTERVAL_SCHEDULER_SPEC,
     EXPR_EVALUATOR_SPEC.name: EXPR_EVALUATOR_SPEC,
+    STRATEGY_BACKTEST_SPEC.name: STRATEGY_BACKTEST_SPEC,
 }
 
 
