@@ -212,7 +212,7 @@ def main():
                 out = _call(sol.merge_and_schedule, [tuple(iv) for iv in case["intervals"]])
             elif task == "expr_evaluator":
                 out = [_call(sol.evaluate_expression, e) for e in case["exprs"]]
-            elif task == "strategy_backtest":
+            elif task in ("strategy_backtest", "strategy_backtest_v2"):
                 out = _run_backtest(sol, case)
             else:
                 out = {"worker_error": "unknown task"}
@@ -457,6 +457,33 @@ def _gen_series(steps: int, drifts: list[tuple[int, float]]) -> list[float]:
     return prices
 
 
+def _gen_noisy_series(steps: int, regimes: list[tuple[int, float, float]], seed: int = 1) -> list[float]:
+    """Deterministic noisy multi-regime price series with volatility spikes (anonymized, no real tickers)."""
+    import random as _rand
+
+    rng = _rand.Random(seed)
+    prices = [100.0]
+    for i in range(steps):
+        drift, vol = 0.0, 0.005
+        for start, d, v in regimes:
+            if i >= start:
+                drift, vol = d, v
+        shock = rng.gauss(drift, vol)
+        prices.append(round(max(1.0, prices[-1] * (1.0 + shock)), 6))
+    return prices
+
+
+def _continuous_backtest_score(metrics: dict[str, float], min_sharpe: float, max_dd: float) -> float:
+    """Smooth [0, 1] score combining Sharpe ratio, drawdown discipline, and fee-aware turnover."""
+    sharpe_norm = max(0.0, min(1.0, (metrics["sharpe"] + 1.0) / (min_sharpe + 1.0)))
+    dd_ratio = metrics["max_drawdown"] / max(1e-6, max_dd)
+    dd_score = max(0.0, min(1.0, 1.5 - dd_ratio))
+    # Gentle penalty when average turnover per bar is excessive (whipsaw fee bleed).
+    turn_penalty = min(0.25, max(0.0, metrics.get("turnover", 0.0) - 25.0) * 0.005)
+    raw = 0.65 * sharpe_norm + 0.35 * dd_score - turn_penalty
+    return round(max(0.0, min(1.0, raw)), 4)
+
+
 def _reference_output(task: str, case: BenchCase) -> Any:
     if task == "lru_cache":
         return _ref_lru(case.inputs)
@@ -467,7 +494,7 @@ def _reference_output(task: str, case: BenchCase) -> Any:
             return {"ok": False, "error": "ValueError"}
     if task == "expr_evaluator":
         return [_ref_expr(e) for e in case.inputs["exprs"]]
-    if task == "strategy_backtest":
+    if task in ("strategy_backtest", "strategy_backtest_v2"):
         return {
             "prices": list(case.inputs["prices"]),
             "fee_bps": float(case.inputs.get("fee_bps", 5.0)),
@@ -544,7 +571,7 @@ def _case_passed(task: str, actual: Any, expected: Any) -> tuple[bool, str]:
                 if a.get("ok") is not False or a.get("error") != e["error"]:
                     return False, f"expected {e['error']}, got {a!r}"[:200]
         return True, ""
-    if task == "strategy_backtest":
+    if task in ("strategy_backtest", "strategy_backtest_v2"):
         if not isinstance(out, dict) or not out.get("ok"):
             return False, f"backtest error: {out!r}"[:200]
         sigs = out.get("signals")
@@ -554,9 +581,15 @@ def _case_passed(task: str, actual: Any, expected: Any) -> tuple[bool, str]:
             return True, ""
         metrics = _eval_backtest_metrics(expected["prices"], sigs, fee_bps=expected["fee_bps"])
         if metrics["sharpe"] < expected["min_sharpe"]:
-            return False, f"sharpe={metrics['sharpe']:.2f} < {expected['min_sharpe']:.2f} (dd={metrics['max_drawdown']:.2%})"
+            return False, (
+                f"sharpe={metrics['sharpe']:.2f} < {expected['min_sharpe']:.2f} "
+                f"(dd={metrics['max_drawdown']:.2%}, turnover={metrics['turnover']:.1f})"
+            )
         if metrics["max_drawdown"] > expected["max_dd"]:
-            return False, f"max_drawdown={metrics['max_drawdown']:.2%} > {expected['max_dd']:.2%}"
+            return False, (
+                f"max_drawdown={metrics['max_drawdown']:.2%} > {expected['max_dd']:.2%} "
+                f"(sharpe={metrics['sharpe']:.2f}, turnover={metrics['turnover']:.1f})"
+            )
         return True, ""
     return False, "unknown task"
 
@@ -698,6 +731,27 @@ class CodingBenchmarkTask:
         passed_n = sum(1 for r in results if r["passed"])
         score = round(passed_n / total, 4)
         solved = passed_n == len(cases) and len(cases) > 0
+        if self.name == "strategy_backtest_v2" and cases and not solved:
+            partials: list[float] = []
+            for c in cases:
+                actual = outputs.get(c.case_id)
+                if isinstance(actual, dict) and isinstance(actual.get("output"), dict) and actual["output"].get("ok"):
+                    sigs = actual["output"].get("signals")
+                    prices = c.inputs["prices"]
+                    if isinstance(sigs, list) and len(sigs) == len(prices) and len(prices) >= 2:
+                        m = _eval_backtest_metrics(prices, sigs, fee_bps=float(c.inputs.get("fee_bps", 10.0)))
+                        partials.append(
+                            _continuous_backtest_score(
+                                m,
+                                min_sharpe=float(c.inputs.get("min_sharpe", 1.5)),
+                                max_dd=float(c.inputs.get("max_dd", 0.16)),
+                            )
+                        )
+                    else:
+                        partials.append(0.0)
+                else:
+                    partials.append(0.0)
+            score = round(min(0.99, sum(partials) / len(partials)), 4) if partials else 0.0
         ev_summary = f"{label}: {passed_n}/{len(cases)} passed (score={score:.4f}, duration={res.duration_sec}s)"
         failures = [r for r in results if not r["passed"]]
         if failures:
@@ -801,6 +855,40 @@ CASES: dict[str, dict[str, tuple[BenchCase, ...]]] = {
             _bt("oos_multi_regime_swing", _gen_series(100, [(0, -0.008), (35, 0.010), (70, -0.008)]), min_sharpe=0.8, max_dd=0.25),
         ),
     },
+    "strategy_backtest_v2": {
+        "visible": (
+            _bt(
+                "noisy_bull_chop",
+                _gen_noisy_series(120, [(0, 0.004, 0.008), (60, 0.000, 0.012)], seed=11),
+                min_sharpe=1.5,
+                max_dd=0.14,
+                fee_bps=10.0,
+            ),
+            _bt(
+                "noisy_trend_flip",
+                _gen_noisy_series(140, [(0, 0.005, 0.008), (70, -0.006, 0.011)], seed=23),
+                min_sharpe=1.5,
+                max_dd=0.16,
+                fee_bps=10.0,
+            ),
+        ),
+        "holdout": (
+            _bt(
+                "oos_vol_spike_crash",
+                _gen_noisy_series(150, [(0, 0.003, 0.007), (50, -0.009, 0.016), (100, 0.004, 0.010)], seed=37),
+                min_sharpe=1.2,
+                max_dd=0.18,
+                fee_bps=10.0,
+            ),
+            _bt(
+                "oos_whipsaw_regime",
+                _gen_noisy_series(160, [(0, -0.004, 0.009), (45, 0.006, 0.009), (90, -0.005, 0.012), (130, 0.004, 0.008)], seed=53),
+                min_sharpe=1.2,
+                max_dd=0.18,
+                fee_bps=10.0,
+            ),
+        ),
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -871,11 +959,28 @@ Do not return NaN/Inf or assume future prices exist.""",
 )
 
 
+STRATEGY_BACKTEST_V2_SPEC = CodingBenchmarkSpec(
+    name="strategy_backtest_v2",
+    title="Noisy Multi-Regime Quant Strategy (Continuous Sharpe, 10 bps Fees)",
+    goal_text="""Implement generate_signal(prices: list[float]) -> float in solution.py.
+HARDER CONTINUOUS BENCHMARK: Given ONLY point-in-time closing prices (prices[:t+1]),
+output target position in [-1.0, 1.0]. Signal[t] earns return[t+1] minus 10 bps (0.10%) fee per unit turnover.
+Prices contain Gaussian noise, sideways chop, volatility spikes, and sudden bull/bear flips.
+Goal: high risk-adjusted Sharpe (>= 1.5 visible, >= 1.2 hidden OOS), controlled max drawdown (<= 14-18%),
+and LOW turnover (avoid whipsaw fee bleed).""",
+    rubric="Out-of-sample risk-adjusted Sharpe after 10 bps fees, low drawdown under vol spikes, smooth low-turnover trend/regime switching, zero look-ahead.",
+    solution_filename="solution.py",
+    visible_cases=CASES["strategy_backtest_v2"]["visible"],
+    holdout_cases=CASES["strategy_backtest_v2"]["holdout"],
+)
+
+
 BENCHMARKS: dict[str, CodingBenchmarkSpec] = {
     LRU_CACHE_SPEC.name: LRU_CACHE_SPEC,
     INTERVAL_SCHEDULER_SPEC.name: INTERVAL_SCHEDULER_SPEC,
     EXPR_EVALUATOR_SPEC.name: EXPR_EVALUATOR_SPEC,
     STRATEGY_BACKTEST_SPEC.name: STRATEGY_BACKTEST_SPEC,
+    STRATEGY_BACKTEST_V2_SPEC.name: STRATEGY_BACKTEST_V2_SPEC,
 }
 
 
