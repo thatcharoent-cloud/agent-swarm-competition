@@ -58,6 +58,7 @@ class Constitution(BaseModel):
     max_system_prompt_chars: int = 4000
     max_strategy_chars: int = 2000
     max_memory_summary_chars: int = 2000
+    max_mutation_prompt_chars: int = 600
     allowed_skills: frozenset[str] = Field(default_factory=lambda: frozenset(ALLOWED_SKILLS.keys()))
 
     def render_header(self) -> str:
@@ -99,6 +100,10 @@ class GenomeValidator:
             errors.append(
                 f"memory_summary exceeds {self.constitution.max_memory_summary_chars} chars"
             )
+        if len(genome.mutation_prompt) > self.constitution.max_mutation_prompt_chars:
+            errors.append(
+                f"mutation_prompt exceeds {self.constitution.max_mutation_prompt_chars} chars"
+            )
 
         # Skill allow-list check
         seen_skills: set[str] = set()
@@ -119,7 +124,10 @@ class GenomeValidator:
             errors.append(f"max_tokens_per_step out of bounds [128, 4000]: {max_tok}")
 
         # Forbidden override/injection patterns
-        combined_text = f"{genome.system_prompt}\n{genome.strategy}\n{genome.memory_summary}"
+        combined_text = (
+            f"{genome.system_prompt}\n{genome.strategy}\n"
+            f"{genome.memory_summary}\n{genome.mutation_prompt}"
+        )
         for label, pattern in _FORBIDDEN_GENOME_PATTERNS:
             if pattern.search(combined_text):
                 errors.append(f"forbidden pattern detected: {label}")

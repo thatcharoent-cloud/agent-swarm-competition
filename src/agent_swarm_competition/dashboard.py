@@ -434,11 +434,17 @@ _DASHBOARD_HTML = """<!doctype html>
   th { color: var(--muted); font-weight: 500; }
   tr.clickable:hover { background: #1f2630; cursor: pointer; }
   pre { background: #0b0f14; border: 1px solid var(--border); border-radius: 6px; padding: 8px; overflow: auto; max-height: 180px; margin: 6px 0; font-size: 11px; white-space: pre-wrap; }
-  .events { max-height: 260px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
-  .evt { padding: 4px 6px; border-bottom: 1px solid #21262d; display: flex; gap: 8px; }
-  .evt-type { min-width: 155px; font-weight: 600; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-bottom: 8px; align-items: center; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
+  .story { background: #131d2b; border: 1px solid #2b4162; border-radius: 8px; padding: 10px 14px; font-size: 13px; line-height: 1.5; }
+  .story strong { color: #fff; }
+  .pill { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; border: 1px solid var(--border); background: #21262d; color: var(--muted); margin-left: 4px; }
+  .events { max-height: 260px; overflow: auto; font-size: 12px; }
+  .evt { padding: 5px 6px; border-bottom: 1px solid #21262d; display: flex; gap: 8px; align-items: baseline; }
+  .evt-type { min-width: 115px; font-weight: 600; font-size: 11px; }
   .t-agent_killed { color: var(--red); }
   .t-agent_cloned { color: var(--cyan); }
+  .t-agent_migrated { color: #a371f7; }
   .t-reward_hacking_caught { color: var(--amber); }
   .t-holdout_verified, .t-run_finished { color: var(--green); }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -458,11 +464,19 @@ _DASHBOARD_HTML = """<!doctype html>
   </div>
 </header>
 <main>
+  <section id="story" class="story">Loading run summary...</section>
   <section class="kpis" id="kpis"></section>
   <section class="bars" id="bars"></section>
   <section class="grid-2">
     <div class="card">
-      <div class="panel-title"><span>Interactive Lineage Tree</span><span class="muted">Click any node to inspect</span></div>
+      <div class="panel-title"><span>Interactive Lineage Tree</span><span class="muted">Click any box to see details</span></div>
+      <div class="legend">
+        <span><span class="dot" style="background:#12261e;border:1px solid #3fb950"></span>Winner (passed hidden tests)</span>
+        <span><span class="dot" style="background:#12232c;border:1px solid #39c5cf"></span>Still competing</span>
+        <span><span class="dot" style="background:#2d1619;border:1px solid #f85149"></span>Eliminated</span>
+        <span><span class="dot" style="background:#2e2212;border:1px solid #d29922"></span>Rule violation</span>
+        <span><span class="pill">I0 / I1</span>Island niche</span>
+      </div>
       <div id="lineage-wrap"><svg id="lineage-svg" width="800" height="280"></svg></div>
     </div>
     <div class="card">
@@ -484,7 +498,7 @@ _DASHBOARD_HTML = """<!doctype html>
     <div class="panel-title"><span>Agents</span><span class="muted" id="agent-count"></span></div>
     <div style="overflow:auto">
       <table>
-        <thead><tr><th>Agent</th><th>Root</th><th>Gen</th><th>Mutation</th><th>Steps</th><th>Best</th><th>Holdout</th><th>Tokens</th><th>Status</th><th>Death</th></tr></thead>
+        <thead><tr><th>Agent</th><th>Root</th><th>Island</th><th>Gen</th><th>How Created</th><th>Steps</th><th>Best Score</th><th>Hidden Tests</th><th>Tokens</th><th>Status</th><th>Eliminated Reason</th></tr></thead>
         <tbody id="agents-tbody"></tbody>
       </table>
     </div>
@@ -497,7 +511,59 @@ let selectedAgentId = null;
 let eventFilter = "all";
 let lastState = null;
 
-const EVENT_FILTERS = ["all", "agent_killed", "agent_cloned", "reward_hacking_caught", "holdout_verified", "agent_evaluated"];
+const EVENT_FILTERS = ["all", "agent_killed", "agent_cloned", "agent_migrated", "reward_hacking_caught", "holdout_verified"];
+const OP_LABELS = {
+  seed: "Initial seed",
+  prompt_tweak: "Prompt tweak",
+  strategy_branch: "New strategy",
+  skill_toggle: "Skill change",
+  hyperparam_perturb: "Tuning",
+  memory_prune: "Memory trim",
+  crossover: "Crossover (A×B)",
+  self_improve: "Self-improve",
+};
+const DEATH_LABELS = {
+  stagnation: "No progress",
+  stall_timeout: "Stalled",
+  error_limit: "Too many errors",
+  violation: "Rule violation",
+  max_steps_exceeded: "Step cap",
+  budget: "Budget hit",
+  run_end: "Run ended",
+  replaced: "Replaced",
+};
+const EVT_LABELS = {
+  all: "All",
+  agent_killed: "Eliminated",
+  agent_cloned: "Cloned",
+  agent_migrated: "Migrated",
+  reward_hacking_caught: "Shortcut caught",
+  holdout_verified: "Hidden check",
+  agent_evaluated: "Scored",
+  agent_spawned: "Spawned",
+  tick_started: "Round started",
+  run_started: "Run started",
+  run_finished: "Finished",
+};
+function opLabel(op) { return OP_LABELS[op] || op || "Seed"; }
+function deathLabel(r) { return DEATH_LABELS[r] || r || "-"; }
+function evtLabel(t) { return EVT_LABELS[t] || t; }
+function evtSentence(e) {
+  const p = e.payload || {};
+  const who = e.agent_id ? `<strong class="mono">${esc(e.agent_id)}</strong>` : "Swarm";
+  if (e.event_type === "agent_killed") return `${who} removed — ${esc(deathLabel(p.reason))} (best ${Number(p.best_score || 0).toFixed(2)})`;
+  if (e.event_type === "agent_cloned") {
+    const mate = p.secondary_parent_id ? ` × <span class="mono">${esc(p.secondary_parent_id)}</span>` : "";
+    return `${who} branched from <span class="mono">${esc(p.parent_id || "?")}</span>${mate} via <em>${esc(opLabel(p.operator))}</em>`;
+  }
+  if (e.event_type === "agent_migrated") return `${who} moved Island ${p.from_island} → Island ${p.to_island}`;
+  if (e.event_type === "reward_hacking_caught") return `${who} passed visible tests but failed hidden tests (${Number(p.holdout_score || 0).toFixed(2)})`;
+  if (e.event_type === "holdout_verified") return `${who} hidden test check: ${p.holdout_passed ? "PASSED" : "FAILED"} (${Number(p.holdout_score || 0).toFixed(2)})`;
+  if (e.event_type === "agent_evaluated") return `${who} scored ${Number(p.score || 0).toFixed(2)} (best ${Number(p.best_score || 0).toFixed(2)})`;
+  if (e.event_type === "agent_spawned") return `${who} joined Island ${p.island_id ?? 0}`;
+  if (e.event_type === "run_finished") return `Run ended: ${esc(p.termination_reason || "done")}`;
+  return `${who} ${esc(JSON.stringify(p).slice(0, 90))}`;
+}
 
 function esc(s) {
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
@@ -539,16 +605,27 @@ function render(s) {
   document.getElementById("run-meta").textContent = run.run_id ? `${run.run_id} | ${run.task_name || ""} | ${run.termination_reason || "in progress"}` : s.run_dir;
 
   const m = s.metrics || {};
+  const b = s.budget || {};
+  const islands = new Set((s.agents || []).map(a => a.island_id)).size;
+  const storyEl = document.getElementById("story");
+  if (!run.run_id) {
+    storyEl.innerHTML = "Waiting for run data. Start a competition with <code>--out demo-runs/my_run</code> and this page will update automatically every 2 seconds.";
+  } else {
+    const winTxt = run.winner_id
+      ? `<strong>${esc(run.winner_id)}</strong> solved <strong>${esc(run.task_name)}</strong> and passed all hidden tests in <strong>${m.ticks_completed} round${m.ticks_completed === 1 ? "" : "s"}</strong>.`
+      : `Task <strong>${esc(run.task_name)}</strong> is <strong>${esc(s.status)}</strong> (${m.ticks_completed} round${m.ticks_completed === 1 ? "" : "s"}, best score <strong>${Number(m.best_visible_score || 0).toFixed(2)}</strong>).`;
+    const hackTxt = m.reward_hacking_caught ? ` Caught <strong>${m.reward_hacking_caught}</strong> shortcut attempt${m.reward_hacking_caught === 1 ? "" : "s"} with hidden tests.` : "";
+    storyEl.innerHTML = `${winTxt} ${m.total_agents ?? 0} agents competed across ${islands || 1} island${islands === 1 ? "" : "s"} (${m.total_kills ?? 0} eliminated, ${m.total_clones ?? 0} cloned).${hackTxt} Spent <strong>${fmtUsd(b.usd_used || 0)}</strong> (${Number(b.tokens_used || 0).toLocaleString()} tokens).`;
+  }
   document.getElementById("kpis").innerHTML = [
-    ["Ticks", m.ticks_completed ?? 0],
-    ["Alive / Dead", `${m.alive_count ?? 0} / ${m.dead_count ?? 0}`],
-    ["Kills / Clones", `${m.total_kills ?? 0} / ${m.total_clones ?? 0}`],
-    ["Reward Hacks", m.reward_hacking_caught ?? 0],
-    ["Best Visible", Number(m.best_visible_score || 0).toFixed(4)],
-    ["Best Holdout", m.best_holdout_score != null ? Number(m.best_holdout_score).toFixed(4) : "n/a"],
+    ["Rounds", m.ticks_completed ?? 0],
+    ["Alive / Out", `${m.alive_count ?? 0} / ${m.dead_count ?? 0}`],
+    ["Eliminated / Cloned", `${m.total_kills ?? 0} / ${m.total_clones ?? 0}`],
+    ["Shortcuts Caught", m.reward_hacking_caught ?? 0],
+    ["Best Score", Number(m.best_visible_score || 0).toFixed(4)],
+    ["Hidden Tests", m.best_holdout_score != null ? Number(m.best_holdout_score).toFixed(4) : "n/a"],
   ].map(([l, v]) => `<div class="card"><div class="kpi-label">${esc(l)}</div><div class="kpi-value">${esc(v)}</div></div>`).join("");
 
-  const b = s.budget || {};
   document.getElementById("bars").innerHTML =
     barHtml("Tokens", b.tokens_used || 0, b.max_tokens || 0, v => Number(v).toLocaleString()) +
     barHtml("USD", b.usd_used || 0, b.max_usd || 0, fmtUsd) +
@@ -605,7 +682,7 @@ function renderLineage(agents) {
       const my = (y1 + y2) / 2;
       parts.push(`<path d="M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}" fill="none" stroke="#484f58" stroke-width="1.5"/>`);
       if (a.mutation_operator) {
-        parts.push(`<text x="${(x1+x2)/2}" y="${my-3}" text-anchor="middle" fill="#8b949e" font-size="10">${esc(a.mutation_operator)}</text>`);
+        parts.push(`<text x="${(x1+x2)/2}" y="${my-3}" text-anchor="middle" fill="#8b949e" font-size="10">${esc(opLabel(a.mutation_operator))}</text>`);
       }
     }
   });
@@ -614,12 +691,13 @@ function renderLineage(agents) {
     const fill = a.status === "winner" ? "#12261e" : a.status === "dead" ? "#2d1619" : a.violation ? "#2e2212" : "#12232c";
     const stroke = a.status === "winner" ? "#3fb950" : a.status === "dead" ? "#f85149" : a.violation ? "#d29922" : "#39c5cf";
     const sel = a.agent_id === selectedAgentId ? " selected" : "";
-    const hold = a.holdout_score != null ? ` h:${a.holdout_score.toFixed(2)}` : "";
-    const tag = a.status === "dead" && a.death_reason ? `dead:${a.death_reason}` : a.status;
+    const hold = a.holdout_score != null ? ` | hidden ${a.holdout_score.toFixed(2)}` : "";
+    const tag = a.status === "dead" && a.death_reason ? `Out: ${deathLabel(a.death_reason)}` : a.status === "winner" ? "Winner" : "Competing";
     parts.push(`<g class="node${sel}" data-id="${esc(a.agent_id)}" transform="translate(${p.x},${p.y})">
       <rect width="${nodeW}" height="${nodeH}" rx="8" fill="${fill}" stroke="${stroke}"/>
       <text x="10" y="18" fill="#e6edf3" font-size="12" font-weight="600">${esc(a.agent_id)}</text>
-      <text x="10" y="34" fill="#8b949e" font-size="10">g${a.generation} t${a.birth_tick} | b:${a.best_score.toFixed(2)}${hold}</text>
+      <text x="${nodeW - 10}" y="18" text-anchor="end" fill="#8b949e" font-size="10">I${a.island_id ?? 0}</text>
+      <text x="10" y="34" fill="#8b949e" font-size="10">gen ${a.generation} | ${a.best_score.toFixed(2)}${hold}</text>
       <text x="10" y="48" fill="${stroke}" font-size="10">${esc(tag)}</text>
     </g>`);
   });
@@ -653,17 +731,18 @@ function renderInspector(a, scoresByAgent) {
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
       <div><span class="muted">Status:</span> <strong>${esc(a.status)}</strong></div>
       <div><span class="muted">Gen:</span> ${a.generation}</div>
-      <div><span class="muted">Root:</span> <span class="mono">${esc(a.root_id)}</span></div>
-      <div><span class="muted">Parent:</span> <span class="mono">${esc(a.parent_id || "seed")}</span></div>
+      <div><span class="muted">Island:</span> I${a.island_id ?? 0}</div>
+      <div><span class="muted">Parent:</span> <span class="mono">${esc(a.parent_id || "seed")}</span>${diff && diff.secondary_parent_id ? ` × <span class="mono">${esc(diff.secondary_parent_id)}</span>` : ""}</div>
       <div><span class="muted">Steps:</span> ${a.steps}</div>
       <div><span class="muted">Tokens/USD:</span> ${a.tokens_used} / ${fmtUsd(a.usd_used)}</div>
       <div><span class="muted">Visible:</span> ${a.best_score.toFixed(4)}</div>
-      <div><span class="muted">Holdout:</span> ${a.holdout_score != null ? a.holdout_score.toFixed(4) : "n/a"}</div>
-      ${a.death_reason ? `<div style="grid-column:1/-1;color:var(--red)">Death: ${esc(a.death_reason)} @ tick ${a.death_tick}</div>` : ""}
+      <div><span class="muted">Hidden tests:</span> ${a.holdout_score != null ? a.holdout_score.toFixed(4) : "n/a"}</div>
+      ${a.death_reason ? `<div style="grid-column:1/-1;color:var(--red)">Removed: ${esc(deathLabel(a.death_reason))} at round ${a.death_tick}</div>` : ""}
     </div>
     <div class="kpi-label">Score History</div>${spark}
     <div class="kpi-label" style="margin-top:8px">Strategy</div><pre>${esc(g.strategy || "(none)")}</pre>
-    ${diff ? `<div class="kpi-label">Mutation (${esc(diff.operator)})</div><pre>${esc(diff.description)}\n${esc(diff.patch || "")}</pre>` : ""}
+    ${diff ? `<div class="kpi-label">Change (${esc(opLabel(diff.operator))})</div><pre>${esc(diff.description)}\n${esc(diff.patch || "")}</pre>` : ""}
+    ${g.mutation_prompt ? `<div class="kpi-label">Mutation Prompt</div><pre>${esc(g.mutation_prompt)}</pre>` : ""}
     ${g.memory_summary ? `<div class="kpi-label">Memory</div><pre>${esc(g.memory_summary)}</pre>` : ""}
   `;
 }
@@ -703,15 +782,15 @@ function renderScores(agents, scoresByAgent) {
 
 function renderEvents(events) {
   document.getElementById("event-chips").innerHTML = EVENT_FILTERS.map(f =>
-    `<span class="chip ${eventFilter === f ? "active" : ""}" data-f="${f}">${f}</span>`
+    `<span class="chip ${eventFilter === f ? "active" : ""}" data-f="${f}">${esc(evtLabel(f))}</span>`
   ).join("");
   document.querySelectorAll(".chip").forEach(el => {
     el.addEventListener("click", () => { eventFilter = el.getAttribute("data-f"); renderEvents(events); });
   });
   const filtered = events.filter(e => eventFilter === "all" || e.event_type === eventFilter).slice(-80).reverse();
   document.getElementById("events-list").innerHTML = filtered.length
-    ? filtered.map(e => `<div class="evt"><span class="muted">t${e.tick}</span><span class="evt-type t-${esc(e.event_type)}">${esc(e.event_type)}</span><span>${esc(e.agent_id || "")}</span><span class="muted">${esc(JSON.stringify(e.payload).slice(0, 120))}</span></div>`).join("")
-    : `<div class="muted">No matching events.</div>`;
+    ? filtered.map(e => `<div class="evt"><span class="muted mono">R${e.tick}</span><span class="evt-type t-${esc(e.event_type)}">${esc(evtLabel(e.event_type))}</span><span>${evtSentence(e)}</span></div>`).join("")
+    : `<div class="muted">No matching events yet.</div>`;
 }
 
 function renderAgentsTable(agents) {
@@ -721,14 +800,15 @@ function renderAgentsTable(agents) {
     <tr class="clickable" data-id="${esc(a.agent_id)}">
       <td class="mono">${esc(a.agent_id)}</td>
       <td class="mono muted">${esc(a.root_id)}</td>
+      <td><span class="pill">I${a.island_id ?? 0}</span></td>
       <td>${a.generation}</td>
-      <td>${esc(a.mutation_operator || "seed")}</td>
+      <td>${esc(opLabel(a.mutation_operator || "seed"))}</td>
       <td>${a.steps}</td>
       <td>${a.best_score.toFixed(4)}</td>
       <td>${a.holdout_score != null ? a.holdout_score.toFixed(4) : "-"}</td>
       <td>${a.tokens_used}</td>
-      <td>${esc(a.status)}</td>
-      <td class="muted">${a.death_reason ? esc(a.death_reason + " @t" + a.death_tick) : "-"}</td>
+      <td>${esc(a.status === "winner" ? "Winner" : a.status === "dead" ? "Out" : "Competing")}</td>
+      <td class="muted">${a.death_reason ? esc(deathLabel(a.death_reason) + " (R" + a.death_tick + ")") : "-"}</td>
     </tr>`).join("");
   document.querySelectorAll("#agents-tbody tr").forEach(el => {
     el.addEventListener("click", () => { selectedAgentId = el.getAttribute("data-id"); render(lastState); });

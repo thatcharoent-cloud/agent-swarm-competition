@@ -14,6 +14,7 @@ MutationOperator = Literal[
     "skill_toggle",
     "hyperparam_perturb",
     "memory_prune",
+    "crossover",
     "self_improve",
 ]
 
@@ -60,6 +61,7 @@ class Genome(BaseModel):
     strategy: str = Field(..., min_length=1, max_length=2000)
     skills: list[SkillRef] = Field(default_factory=list)
     memory_summary: str = Field(default="", max_length=2000)
+    mutation_prompt: str = Field(default="", max_length=600)
     hyperparams: dict[str, Any] = Field(
         default_factory=lambda: {"temperature": 0.7, "max_tokens_per_step": 2000}
     )
@@ -79,6 +81,7 @@ class MutationDiff(BaseModel):
     before_hash: str
     after_hash: str
     patch: str
+    secondary_parent_id: Optional[str] = None
 
 
 class Lineage(BaseModel):
@@ -246,6 +249,13 @@ class SwarmConfig(BaseModel):
     softmax_temperature: float = Field(default=0.5, gt=0.0)
     novelty_k: int = Field(default=3, ge=1)
     self_improve_interval: int = Field(default=3, ge=1)  # K_si
+
+    # v0.2 Evolution & Diversity (Milestone 3)
+    num_islands: int = Field(default=2, ge=1, le=16)
+    migration_interval: int = Field(default=5, ge=0)  # ticks between ring migrations (0=off)
+    crossover_prob: float = Field(default=0.20, ge=0.0, le=1.0)
+    diversity_floor: float = Field(default=0.15, ge=0.0, le=1.0)
+    enable_evolvable_mutation_prompt: bool = False
 
     # Sandbox
     sandbox_timeout_sec: float = Field(default=10.0, gt=0.1)

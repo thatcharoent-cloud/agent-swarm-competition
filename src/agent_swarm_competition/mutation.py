@@ -36,6 +36,14 @@ _STRATEGY_BRANCHES = [
 ]
 
 
+_MUTATION_PROMPT_TEMPLATES = [
+    "Make one targeted change that removes the biggest remaining edge-case failure.",
+    "Refactor the weakest invariant first while keeping passing cases intact.",
+    "Prefer clean stdlib decomposition over clever shortcuts when mutating strategy.",
+    "When stuck, drop redundant assumptions and try a fresh algorithmic framing.",
+]
+
+
 def _unified_diff(before: str, after: str, field_name: str) -> str:
     diff = difflib.unified_diff(
         before.splitlines(),
@@ -63,9 +71,22 @@ class MutationEngine:
         self,
         rng: random.Random,
         exclude: Optional[set[MutationOperator]] = None,
+        diversity_ratio: float = 1.0,
+        diversity_floor: float = 0.15,
     ) -> MutationOperator:
         excluded = exclude or set()
-        candidates = [(op, w) for op, w in OPERATOR_WEIGHTS if op not in excluded]
+        # Adaptive mutation: when diversity drops below floor, bias strongly toward exploration.
+        low_div = diversity_ratio < diversity_floor
+        candidates: list[tuple[MutationOperator, float]] = []
+        for op, w in OPERATOR_WEIGHTS:
+            if op in excluded:
+                continue
+            adj = w
+            if low_div and op == "strategy_branch":
+                adj = w * 2.5
+            elif low_div and op == "prompt_tweak":
+                adj = w * 1.3
+            candidates.append((op, adj))
         ops = [op for op, _ in candidates]
         weights = [w for _, w in candidates]
         return rng.choices(ops, weights=weights, k=1)[0]
@@ -162,29 +183,119 @@ class MutationEngine:
 
         raise ValueError(f"Unsupported mutation operator: {operator}")
 
+    def crossover(
+        self,
+        parent_a: Genome,
+        parent_b: Genome,
+        parent_b_agent_id: str,
+        rng: random.Random,
+        enable_evolvable_mutation_prompt: bool = False,
+    ) -> tuple[Genome, MutationDiff]:
+        """Combine strategy/prompt from parent_a with skills & memory from parent_b."""
+        before_hash = parent_a.content_hash()
+        merged_skills_map: dict[str, SkillRef] = {}
+        for sk in parent_a.skills:
+            if sk.name in self.validator.constitution.allowed_skills:
+                merged_skills_map[sk.name] = SkillRef(**sk.model_dump())
+        for sk in parent_b.skills:
+            if sk.name in self.validator.constitution.allowed_skills and sk.name not in merged_skills_map:
+                merged_skills_map[sk.name] = SkillRef(**sk.model_dump())
+        merged_skills = list(merged_skills_map.values())
+
+        mem_parts = [p.strip() for p in (parent_a.memory_summary, parent_b.memory_summary) if p and p.strip()]
+        # Deduplicate lines preserving order and stay within char cap.
+        seen_lines: set[str] = set()
+        dedup_lines: list[str] = []
+        for part in mem_parts:
+            for ln in part.splitlines():
+                key = ln.strip()
+                if key and key not in seen_lines:
+                    seen_lines.add(key)
+                    dedup_lines.append(ln)
+        merged_mem = "\n".join(dedup_lines)[: self.validator.constitution.max_memory_summary_chars]
+
+        mut_prompt = parent_a.mutation_prompt or parent_b.mutation_prompt
+        if enable_evolvable_mutation_prompt and not mut_prompt:
+            mut_prompt = rng.choice(_MUTATION_PROMPT_TEMPLATES)
+
+        data = parent_a.model_dump()
+        data["genome_id"] = f"gen-{uuid.uuid4().hex[:8]}"
+        data["version"] = max(parent_a.version, parent_b.version) + 1
+        data["parent_genome_id"] = parent_a.genome_id
+        data["skills"] = [s.model_dump() for s in merged_skills]
+        data["memory_summary"] = merged_mem
+        data["mutation_prompt"] = mut_prompt[: self.validator.constitution.max_mutation_prompt_chars]
+
+        candidate = Genome(**data)
+        if not self.validator.validate(candidate):
+            patch = json.dumps(
+                {
+                    "strategy_from": parent_a.genome_id,
+                    "skills_memory_from": parent_b.genome_id,
+                    "merged_skills": [s.name for s in merged_skills],
+                },
+                sort_keys=True,
+            )
+            return candidate, MutationDiff(
+                operator="crossover",
+                description=f"crossover: strategy from A + skills/memory from {parent_b_agent_id}",
+                before_hash=before_hash,
+                after_hash=candidate.content_hash(),
+                patch=patch,
+                secondary_parent_id=parent_b_agent_id,
+            )
+
+        # Safe fallback: mutate parent_a normally if crossover fails validation.
+        return self.mutate(
+            parent_a,
+            rng,
+            operator="strategy_branch",
+            enable_evolvable_mutation_prompt=enable_evolvable_mutation_prompt,
+        )
+
     def mutate(
         self,
         parent: Genome,
         rng: random.Random,
         operator: Optional[MutationOperator] = None,
+        diversity_ratio: float = 1.0,
+        diversity_floor: float = 0.15,
+        enable_evolvable_mutation_prompt: bool = False,
     ) -> tuple[Genome, MutationDiff]:
         """Apply exactly 1 controlled mutation; validate; retry once on failure; fallback cleanly."""
         before_hash = parent.content_hash()
-        unavailable: set[MutationOperator] = set()
+        unavailable: set[MutationOperator] = {"crossover"}
         if not self.memory_is_prunable(parent.memory_summary):
             # Never pick or log a no-op memory_prune on empty memory.
             unavailable.add("memory_prune")
         if operator is None or operator in unavailable:
-            chosen = self.choose_operator(rng, exclude=unavailable)
+            chosen = self.choose_operator(
+                rng,
+                exclude=unavailable,
+                diversity_ratio=diversity_ratio,
+                diversity_floor=diversity_floor,
+            )
         else:
             chosen = operator
 
         tried: set[MutationOperator] = set()
         for attempt in range(2):
-            op = chosen if attempt == 0 else self.choose_operator(rng, exclude=tried | unavailable)
+            op = (
+                chosen
+                if attempt == 0
+                else self.choose_operator(
+                    rng,
+                    exclude=tried | unavailable,
+                    diversity_ratio=diversity_ratio,
+                    diversity_floor=diversity_floor,
+                )
+            )
             tried.add(op)
             try:
                 candidate, desc, patch = self._apply_operator(parent, op, rng)
+                if enable_evolvable_mutation_prompt and rng.random() < 0.35:
+                    new_mp = rng.choice(_MUTATION_PROMPT_TEMPLATES)[: self.validator.constitution.max_mutation_prompt_chars]
+                    candidate = candidate.model_copy(update={"mutation_prompt": new_mp})
                 if not self.validator.validate(candidate):
                     return candidate, MutationDiff(
                         operator=op,

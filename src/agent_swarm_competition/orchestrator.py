@@ -30,7 +30,7 @@ from .schemas import (
     SwarmRunSummary,
     TerminationReason,
 )
-from .selection import SelectionPolicy
+from .selection import SelectionPolicy, compute_diversity, select_migrants
 from .storage import RunStore
 
 _SEED_STRATEGIES = [
@@ -115,7 +115,7 @@ class SwarmOrchestrator:
                     parent_id=None,
                     root_id=agent_id,
                     generation=0,
-                    island_id=i % 2,
+                    island_id=i % self.cfg.num_islands,
                     birth_tick=0,
                 ),
                 workspace_path=str(ws),
@@ -165,13 +165,28 @@ class SwarmOrchestrator:
         tick: int,
         forced_operator: Optional[str] = None,
         from_archive: bool = False,
+        secondary_parent: Optional[Agent] = None,
+        target_island: Optional[int] = None,
+        diversity_ratio: float = 1.0,
     ) -> Agent:
         clone_id = self._next_agent_id("clone")
-        mutated_genome, diff = self.mutation_engine.mutate(
-            parent.genome,
-            self.rng,
-            operator=forced_operator,  # type: ignore[arg-type]
-        )
+        if secondary_parent is not None and forced_operator == "crossover":
+            mutated_genome, diff = self.mutation_engine.crossover(
+                parent.genome,
+                secondary_parent.genome,
+                secondary_parent.agent_id,
+                self.rng,
+                enable_evolvable_mutation_prompt=self.cfg.enable_evolvable_mutation_prompt,
+            )
+        else:
+            mutated_genome, diff = self.mutation_engine.mutate(
+                parent.genome,
+                self.rng,
+                operator=forced_operator,  # type: ignore[arg-type]
+                diversity_ratio=diversity_ratio,
+                diversity_floor=self.cfg.diversity_floor,
+                enable_evolvable_mutation_prompt=self.cfg.enable_evolvable_mutation_prompt,
+            )
         ws = self.workspaces_dir / clone_id
         ws.mkdir(parents=True, exist_ok=True)
 
@@ -193,7 +208,7 @@ class SwarmOrchestrator:
                 parent_id=parent.agent_id,
                 root_id=parent.lineage.root_id,
                 generation=parent.lineage.generation + 1,
-                island_id=parent.lineage.island_id,
+                island_id=target_island if target_island is not None else parent.lineage.island_id,
                 mutation_diff=diff,
                 birth_tick=tick,
             ),
@@ -213,8 +228,10 @@ class SwarmOrchestrator:
             clone.agent_id,
             {
                 "parent_id": parent.agent_id,
+                "secondary_parent_id": secondary_parent.agent_id if secondary_parent else None,
                 "root_id": clone.lineage.root_id,
                 "generation": clone.lineage.generation,
+                "island_id": clone.lineage.island_id,
                 "from_archive": from_archive,
                 "operator": diff.operator,
                 "description": diff.description,
@@ -487,11 +504,12 @@ class SwarmOrchestrator:
                 # Per-agent step cap after this tick's step (no extra step will run).
                 self._retire_step_capped(tick)
 
-                # 6. CLONE & MUTATE into free slots
+                # 6. CLONE & MUTATE into free slots (with adaptive diversity + crossover + islands)
                 alive_after_kills = [a for a in self.agents if a.status == "alive"]
+                sigs = {a.agent_id: self.task.behavior_signature(a) for a in self.agents}
+                div_ratio = compute_diversity(alive_after_kills, sigs, k=self.cfg.novelty_k)
                 free_slots = max(0, self.cfg.max_population - len(alive_after_kills))
                 if free_slots > 0:
-                    sigs = {a.agent_id: self.task.behavior_signature(a) for a in self.agents}
                     archive = sorted(
                         [a for a in self.agents if not a.violation],
                         key=lambda a: (-a.best_score, a.steps),
@@ -510,6 +528,27 @@ class SwarmOrchestrator:
                             tick=tick,
                             forced_operator=spec.forced_operator,
                             from_archive=spec.from_archive,
+                            secondary_parent=spec.secondary_parent,
+                            target_island=spec.target_island,
+                            diversity_ratio=div_ratio,
+                        )
+
+                # Periodic island ring migration (v0.2 diversity)
+                if (
+                    self.cfg.num_islands > 1
+                    and self.cfg.migration_interval > 0
+                    and tick % self.cfg.migration_interval == 0
+                ):
+                    alive_now = [a for a in self.agents if a.status == "alive"]
+                    for migrant, from_isl, to_isl in select_migrants(alive_now, self.cfg.num_islands):
+                        migrant.lineage.island_id = to_isl
+                        self.store.upsert_agent(self.run_id, migrant)
+                        self.store.log_event(
+                            self.run_id,
+                            tick,
+                            "agent_migrated",
+                            migrant.agent_id,
+                            {"from_island": from_isl, "to_island": to_isl, "best_score": migrant.best_score},
                         )
 
                 self.store.record_budget(self.run_id, tick, self.budget.snapshot())

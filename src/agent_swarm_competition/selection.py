@@ -17,6 +17,45 @@ class CloneSpec:
     parent: Agent
     from_archive: bool = False
     forced_operator: Optional[str] = None
+    secondary_parent: Optional[Agent] = None
+    target_island: Optional[int] = None
+
+
+def compute_diversity(
+    agents: list[Agent],
+    signatures: dict[str, list[float]],
+    k: int = 3,
+) -> float:
+    """Mean normalized novelty across alive agents (1.0 for <=1 agent)."""
+    if len(agents) <= 1:
+        return 1.0
+    nov = novelty_scores(agents, signatures, k=k)
+    return sum(nov.values()) / len(nov) if nov else 0.0
+
+
+def select_migrants(
+    alive: list[Agent],
+    num_islands: int,
+) -> list[tuple[Agent, int, int]]:
+    """Ring migration: pick the top-scoring non-violating agent per island to migrate
+    to ``(island_id + 1) % num_islands``. Returns ``[(agent, from_island, to_island)]``.
+    """
+    if num_islands <= 1:
+        return []
+    by_island: dict[int, list[Agent]] = {}
+    for ag in alive:
+        if ag.status == "alive" and not ag.violation:
+            by_island.setdefault(ag.lineage.island_id % num_islands, []).append(ag)
+    migrants: list[tuple[Agent, int, int]] = []
+    for island_id in sorted(by_island.keys()):
+        cohort = by_island[island_id]
+        # Keep at least 1 agent on an island so migration never empties it.
+        if len(cohort) < 2:
+            continue
+        best = max(cohort, key=lambda a: (a.best_score, -a.steps))
+        to_island = (island_id + 1) % num_islands
+        migrants.append((best, island_id, to_island))
+    return migrants
 
 
 def progress_rate(agent: Agent, window: int) -> float:
@@ -224,21 +263,33 @@ class SelectionPolicy:
         all_for_novelty = list({a.agent_id: a for a in (alive + pool_archive)}.values())
         nov_map = novelty_scores(all_for_novelty, signatures, k=cfg.novelty_k)
 
-        # Check population diversity floor: if mean novelty among alive is very low, force strategy_branch
+        # Check population diversity floor: if mean novelty among alive is below floor,
+        # bias toward exploration (strategy_branch / adaptive mutation weights).
         alive_nov = [nov_map.get(a.agent_id, 0.5) for a in alive]
-        low_diversity = bool(alive_nov) and (sum(alive_nov) / len(alive_nov) < 0.15)
+        low_diversity = bool(alive_nov) and (sum(alive_nov) / len(alive_nov) < cfg.diversity_floor)
+
+        # Island balance: target the least-populated island for each new clone.
+        island_counts: dict[int, int] = {i: 0 for i in range(cfg.num_islands)}
+        for a in alive:
+            isl = a.lineage.island_id % cfg.num_islands
+            island_counts[isl] = island_counts.get(isl, 0) + 1
 
         chosen_specs: list[CloneSpec] = []
         used_parent_counts: dict[str, int] = {}
 
         for _ in range(n_to_clone):
+            target_island = min(island_counts.keys(), key=lambda i: (island_counts[i], i)) if cfg.num_islands > 1 else 0
+
             # Filter alive pool by per-parent-per-tick cap and 40% lineage cap
-            candidates = [
+            base_candidates = [
                 a
                 for a in pool_alive
                 if used_parent_counts.get(a.agent_id, 0) < cfg.max_clones_per_parent_per_tick
                 and lineage_counts.get(a.lineage.root_id, 0) < max_per_lineage
             ]
+            # Prefer parents from the target island (niche isolation) when available.
+            island_candidates = [a for a in base_candidates if (a.lineage.island_id % cfg.num_islands) == target_island]
+            candidates = island_candidates if island_candidates else base_candidates
             from_archive = False
 
             # Archive fallback when active parents are capped or exhausted
@@ -276,16 +327,26 @@ class SelectionPolicy:
             probs = _softmax(fitness, cfg.softmax_temperature)
             picked = rng.choices(candidates, weights=probs, k=1)[0]
 
+            # Optional crossover: pair with a distinct non-violating parent when enabled.
+            secondary: Optional[Agent] = None
+            mate_pool = [a for a in (alive + pool_archive) if not a.violation and a.agent_id != picked.agent_id]
+            if mate_pool and cfg.crossover_prob > 0.0 and rng.random() < cfg.crossover_prob:
+                secondary = rng.choice(mate_pool)
+
             used_parent_counts[picked.agent_id] = used_parent_counts.get(picked.agent_id, 0) + 1
             lineage_counts[picked.lineage.root_id] = (
                 lineage_counts.get(picked.lineage.root_id, 0) + 1
             )
+            island_counts[target_island] = island_counts.get(target_island, 0) + 1
+            forced_op = "crossover" if secondary is not None else ("strategy_branch" if low_diversity else None)
             chosen_specs.append(
                 CloneSpec(
                     parent=picked,
                     # Authoritative: archive origin depends on the picked parent, not the pool flag.
                     from_archive=picked.agent_id not in alive_ids and picked.status != "alive",
-                    forced_operator="strategy_branch" if low_diversity else None,
+                    forced_operator=forced_op,
+                    secondary_parent=secondary,
+                    target_island=target_island,
                 )
             )
 
